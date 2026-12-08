@@ -5,9 +5,12 @@ from anthropic import Anthropic
 from pydantic import BaseModel, Field
 from typing import Optional, Literal
 from urllib.parse import urlparse
+import base64
+import io
 import re
 from datetime import datetime, timedelta
 import logging
+from PIL import Image, ImageOps
 from config_secrets import get_anthropic_api_key, get_anthropic_workspace_id
 
 logger = logging.getLogger(__name__)
@@ -138,10 +141,54 @@ class EventDetailsList(BaseModel):
     events: list[EventDetails]
 
 
-def extract_event_info(input_text: str, model: str = "claude-haiku-5-5"):
+MAX_IMAGE_EDGE = 1280
+SUPPORTED_MEDIA_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
+
+
+def prepare_image_for_llm(image_bytes: bytes, media_type: Optional[str] = None) -> tuple[str, str]:
+    """Auto-orient, downscale (max 1280px edge to minimize vision tokens), and
+    base64-encode an image for Anthropic's Messages API.
+    Returns (base64_data, normalized_media_type).
+    """
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            img = ImageOps.exif_transpose(img)
+            if max(img.size) > MAX_IMAGE_EDGE:
+                img.thumbnail((MAX_IMAGE_EDGE, MAX_IMAGE_EDGE), Image.Resampling.LANCZOS)
+            # Flatten alpha onto white background before JPEG encoding for crisp text readability
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                rgba = img.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[-1])
+                img = bg
+            elif img.mode != "RGB":
+                img = img.convert("RGB")
+
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=85, optimize=True)
+            encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+            return encoded, "image/jpeg"
+    except Exception as e:
+        norm_type = (media_type or "").lower()
+        if norm_type == "image/jpg":
+            norm_type = "image/jpeg"
+        if norm_type in SUPPORTED_MEDIA_TYPES and len(image_bytes) <= 5 * 1024 * 1024:
+            logger.warning(f"Image preprocessing failed ({e}); sending original {norm_type} bytes.")
+            return base64.b64encode(image_bytes).decode("ascii"), norm_type
+        raise ValueError(f"Unsupported or unreadable image file: {e}")
+
+
+def extract_event_info(
+    input_text: str = "",
+    model: str = "claude-haiku-5-5",
+    images: Optional[list[tuple[bytes, Optional[str]]]] = None,
+):
     """Extract event details using Anthropic Claude.
     Returns list[EventDetails].
-    Scrapes URLs and combines them with any accompanying text for unified LLM extraction."""
+    Scrapes URLs and combines them with any accompanying text and/or images for unified LLM extraction."""
+    input_text = input_text or ""
+    images = images or []
+
     # Find all URLs in the input (both standalone lines and inline mobile shares)
     urls = extract_urls(input_text)
 
@@ -158,7 +205,8 @@ def extract_event_info(input_text: str, model: str = "claude-haiku-5-5"):
         current_time_str = now.strftime("%H:%M")
         current_day_name = now.strftime("%A")
         return (
-            f"You are an event extraction assistant. Extract details from the following text. "
+            f"You are an event extraction assistant. Extract details from the provided text, scraped web content, and/or attached images (such as event flyers, posters, screenshots, or apartment listings). "
+            f"If both an image and accompanying text are provided, combine all details from both. "
             f"Interpret dates/times as Europe/Zurich local time. "
             f"Today's reference date is {current_date_str} ({current_day_name}) and the current local time is {current_time_str} (Europe/Zurich timezone). "
             f"Use this reference date and time to resolve relative date/time descriptions like 'tomorrow', 'today', 'next Wednesday', etc. "
@@ -166,8 +214,8 @@ def extract_event_info(input_text: str, model: str = "claude-haiku-5-5"):
             f"Provide dates in YYYY-MM-DD format. "
             f"Convert all start and end times to strict 24-hour 'HH:MM' format, cleaning up any separators like '.' or ';' and converting from AM/PM if necessary (e.g., '14:00' instead of '14.00' or '2pm'). "
             f"Do NOT invent times; return null if not present. "
-            f"Check if the text or URL has information like rooms and rents; if so, it is about an apartment viewing/visit. "
-            f"Apartment viewings can be provided as a combination of a URL (containing flat details) and text (containing the date/time of the visit). "
+            f"Check if the text, image, or URL has information like rooms and rents; if so, it is about an apartment viewing/visit. "
+            f"Apartment viewings can be provided as a combination of a URL or image (containing flat details) and text (containing the date/time of the visit). "
             f"If the entry is an apartment viewing/visit: "
             f"- Set the category to 'Apartment Viewing'. "
             f"- Set the price to the rent (e.g., '1500 CHF' or '1500/month'). "
@@ -175,7 +223,7 @@ def extract_event_info(input_text: str, model: str = "claude-haiku-5-5"):
             f"- Set the title to include the street name and number of the apartment (e.g., 'Apartment Viewing: [Street Name] [Number]')."
             f"- Set 'available_from' to the date the apartment is available from (usually YYYY-MM-DD, or leave blank/null if it cannot be determined)."
             f"- Set 'monthly_rent' to the rent amount in CHF (e.g. '2500', or leave blank/null if it cannot be found)."
-            f"- Set 'source' to the source website/platform (either from the text or the URL, e.g. 'Flatfox', 'homegate.ch', or leave blank/null if it cannot be found)."
+            f"- Set 'source' to the source website/platform (either from the text, image, or URL, e.g. 'Flatfox', 'homegate.ch', or leave blank/null if it cannot be found)."
         )
 
     # Scrape all URLs
@@ -183,27 +231,51 @@ def extract_event_info(input_text: str, model: str = "claude-haiku-5-5"):
     for url in urls:
         scraped = scrape_url(url)
         scraped_contents.append(f"--- Scraped Content from {url} ---\n{scraped}")
-        
+
     # Combine scraped contents and the original input
     combined_content = ""
     if scraped_contents:
         combined_content += "\n\n".join(scraped_contents) + "\n\n"
-    
-    combined_content += f"--- User Input ---\n{input_text}"
-    
+
+    if input_text.strip():
+        combined_content += f"--- User Input ---\n{input_text}"
+    elif images:
+        combined_content += "Extract all event or apartment viewing details from the attached image(s)."
+
+    if images:
+        user_content = []
+        for img_bytes, media_type in images:
+            b64_data, norm_media_type = prepare_image_for_llm(img_bytes, media_type)
+            user_content.append(
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": norm_media_type,
+                        "data": b64_data,
+                    },
+                }
+            )
+        user_content.append({"type": "text", "text": combined_content})
+    else:
+        user_content = combined_content
+
     system_prompt = build_prompt()
     try:
         workspace_id = get_anthropic_workspace_id()
-        client_kwargs = {"api_key": get_anthropic_api_key()}
+        default_headers = {"Accept-Encoding": "gzip, deflate"}
         if workspace_id:
-            client_kwargs["default_headers"] = {"anthropic-workspace-id": workspace_id}
-        client = Anthropic(**client_kwargs)
+            default_headers["anthropic-workspace-id"] = workspace_id
+        client = Anthropic(
+            api_key=get_anthropic_api_key(),
+            default_headers=default_headers,
+        )
         response = client.messages.parse(
             model=model,
             max_tokens=4096,
             system=system_prompt,
             messages=[
-                {"role": "user", "content": combined_content}
+                {"role": "user", "content": user_content}
             ],
             output_format=EventDetailsList,
             thinking={"type": "disabled"},

@@ -21,7 +21,7 @@ from calendar_api import get_calendar_service, get_or_create_calendar, add_event
 logger = logging.getLogger(__name__)
 
 # --- Mode Resolution & Configuration ---
-APP_VERSION = "6.2"
+APP_VERSION = "6.4"
 app_mode = st.query_params.get("mode", "event")
 
 if app_mode == "apartment":
@@ -32,8 +32,8 @@ if app_mode == "apartment":
     SUBTITLE = f"Capture apartment search viewings directly to your calendar. · v{APP_VERSION}"
     
     BANNER_LEAD = "Think of it as a Pocket where you throw in details about apartment viewings and visits in a separate Google Calendar."
-    BANNER_EG = "e.g. an email confirmation with viewing details? a URL from flatfox.ch, homegate.ch, or other listing sites? Just paste it."
-    BANNER_FEAT_2 = "The apartment listing URLs or description text will be sent to Anthropic's API for processing. Anthropic retains API data for up to 30 days for safety monitoring, and does not use commercial API data to train models. Do not paste highly sensitive personal information."
+    BANNER_EG = "e.g. an email confirmation with viewing details, a URL from flatfox.ch or homegate.ch, or a screenshot/photo of a listing? Just paste or upload it."
+    BANNER_FEAT_2 = "The apartment listing URLs, description text, or uploaded pictures will be sent to Anthropic's API for processing. Anthropic retains API data for up to 30 days for safety monitoring, and does not use commercial API data to train models. Do not submit highly sensitive personal information."
     BANNER_FEAT_3 = f"It will create a new calendar '{DEFAULT_CALENDAR}' and add viewings, not touching your main Calendar. You can even use a different Google account if you want."
 else:
     APP_NAME = "EventSnap"
@@ -43,8 +43,8 @@ else:
     SUBTITLE = f"Capture interesting events directly to your calendar. · v{APP_VERSION}"
     
     BANNER_LEAD = "Think of it as a Pocket where you throw in infos. about interesting events in a separate Google Calendar."
-    BANNER_EG = "e.g. an email with 5 events at your club or uni? a Url from meetup.com or any other website? No Problem, just paste it."
-    BANNER_FEAT_2 = "The event URLs or Text will be sent to Anthropic's API for processing. Anthropic retains API data for up to 30 days for safety monitoring, and does not use commercial API data to train models. Do not paste highly sensitive personal information."
+    BANNER_EG = "e.g. an email with 5 events at your club or uni, a URL from meetup.com, or a photo/screenshot of a flyer or poster? Just paste or upload it."
+    BANNER_FEAT_2 = "The event URLs, text, or uploaded pictures will be sent to Anthropic's API for processing. Anthropic retains API data for up to 30 days for safety monitoring, and does not use commercial API data to train models. Do not submit highly sensitive personal information."
     BANNER_FEAT_3 = f"It will create a new calendar '{DEFAULT_CALENDAR}' and add events, not touching your main Calendar. You can even use a different Google account if you want."
 
 # --- Page Config & Mobile Styling ---
@@ -385,9 +385,12 @@ if st.session_state.pop("share_loaded_notice", False):
 
 if "event_text" not in st.session_state:
     st.session_state["event_text"] = ""
+if "uploader_key" not in st.session_state:
+    st.session_state["uploader_key"] = 0
 
 def clear_event_text():
     st.session_state["event_text"] = ""
+    st.session_state["uploader_key"] = st.session_state.get("uploader_key", 0) + 1
 
 # Calculate dynamic height based on lines
 current_text = st.session_state.get("event_text", "")
@@ -395,6 +398,11 @@ num_lines = current_text.count("\n") + 1
 dynamic_height = max(150, min(num_lines * 24 + 40, 800))  # 150px min, 800px max
 
 input_label = "Paste an apartment listing URL or viewing invitation details:" if app_mode == "apartment" else "Paste an event URL or description:"
+image_label = (
+    "Or select a picture from your gallery / PC (listing screenshot, invitation):"
+    if app_mode == "apartment"
+    else "Or select a picture from your gallery / PC (event flyer, poster, screenshot):"
+)
 button_label = "Capture Viewing" if app_mode == "apartment" else "Capture Event"
 
 event_input = st.text_area(
@@ -404,6 +412,15 @@ event_input = st.text_area(
     placeholder=TEXT_PLACEHOLDER,
     max_chars=5000
 )
+
+uploaded_image = st.file_uploader(
+    image_label,
+    type=["png", "jpg", "jpeg", "webp", "gif"],
+    key=f"event_image_{st.session_state['uploader_key']}",
+)
+
+if uploaded_image is not None:
+    st.image(uploaded_image, width=320)
 
 # Align Clear on the left, Capture on the right
 col_btn1, col_space, col_btn2 = st.columns([2, 6, 2])
@@ -429,18 +446,30 @@ if submitted:
         st.error("🚫 Session limit reached (maximum 30 captures per session). Please refresh the page to reset.")
         st.stop()
 
-    input_error = "Please enter a URL or viewing details." if app_mode == "apartment" else "Please enter a URL or event description."
+    input_error = (
+        "Please enter a URL, viewing details, or select a picture."
+        if app_mode == "apartment"
+        else "Please enter a URL, event description, or select a picture."
+    )
     spinner_msg = "Extracting viewing details..." if app_mode == "apartment" else "Extracting event details..."
     
-    if not event_input.strip():
+    if not event_input.strip() and uploaded_image is None:
         st.error(input_error)
+    elif uploaded_image is not None and uploaded_image.size > 10 * 1024 * 1024:
+        st.error("⚠️ Image is too large (maximum 10 MB). Please select a smaller picture.")
     else:
+        images_payload = (
+            [(uploaded_image.getvalue(), uploaded_image.type)]
+            if uploaded_image is not None
+            else None
+        )
         with st.spinner(spinner_msg):
             try:
                 # 1. Extract Info
                 details_list = extract_event_info(
                     event_input,
                     model="claude-haiku-5-5",
+                    images=images_payload,
                 )
                 
                 # Process each extracted event with smart calendar routing

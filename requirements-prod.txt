@@ -7,4 +7,5 @@ anthropic>=2.0.0
 beautifulsoup4
 requests
 pydantic
+Pillow
 python-dateutil
