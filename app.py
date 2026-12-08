@@ -21,7 +21,7 @@ from calendar_api import get_calendar_service, get_or_create_calendar, add_event
 logger = logging.getLogger(__name__)
 
 # --- Mode Resolution & Configuration ---
-APP_VERSION = "6.4"
+APP_VERSION = "6.5"
 app_mode = st.query_params.get("mode", "event")
 
 if app_mode == "apartment":
@@ -152,6 +152,52 @@ st.markdown("""
     }
     div.st-key-logoutbtn button:hover {
         background-color: #e65100 !important;
+    }
+    /* Style image picker as a compact button with an image icon */
+    div.st-key-img_picker_wrap [data-testid="stFileUploader"] {
+        width: 100%;
+    }
+    div.st-key-img_picker_wrap [data-testid="stFileUploaderDropzone"] {
+        padding: 0 !important;
+        background: transparent !important;
+        border: none !important;
+        min-height: 0 !important;
+        display: flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+    }
+    div.st-key-img_picker_wrap [data-testid="stFileUploaderDropzoneInstructions"],
+    div.st-key-img_picker_wrap [data-testid="stFileUploaderFile"],
+    div.st-key-img_picker_wrap ul,
+    div.st-key-img_picker_wrap small {
+        display: none !important;
+    }
+    div.st-key-img_picker_wrap [data-testid="stFileUploaderDropzone"] > span,
+    div.st-key-img_picker_wrap [data-testid="stFileUploaderDropzone"] > div {
+        width: 100% !important;
+    }
+    div.st-key-img_picker_wrap [data-testid="stFileUploaderDropzone"] button {
+        width: 100% !important;
+        height: 50px !important;
+        border-radius: 8px !important;
+        background-color: #1976D2 !important;
+        border: 1px solid #1976D2 !important;
+        color: transparent !important;
+        font-size: 0 !important;
+        padding: 0 !important;
+        margin: 0 !important;
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='3' width='18' height='18' rx='2' ry='2'/%3E%3Ccircle cx='8.5' cy='8.5' r='1.5'/%3E%3Cpolyline points='21 15 16 10 5 21'/%3E%3C/svg%3E") !important;
+        background-repeat: no-repeat !important;
+        background-position: center !important;
+        background-size: 24px 24px !important;
+        cursor: pointer !important;
+    }
+    div.st-key-img_picker_wrap [data-testid="stFileUploaderDropzone"] button * {
+        display: none !important;
+    }
+    div.st-key-img_picker_wrap [data-testid="stFileUploaderDropzone"] button:hover {
+        background-color: #1565C0 !important;
+        border-color: #1565C0 !important;
     }
     .stTextInput>div>div>input {
         border-radius: 8px;
@@ -413,21 +459,23 @@ event_input = st.text_area(
     max_chars=5000
 )
 
-uploaded_image = st.file_uploader(
-    image_label,
-    type=["png", "jpg", "jpeg", "webp", "gif"],
-    key=f"event_image_{st.session_state['uploader_key']}",
-)
-
-if uploaded_image is not None:
-    st.image(uploaded_image, width=320)
-
-# Align Clear on the left, Capture on the right
-col_btn1, col_space, col_btn2 = st.columns([2, 6, 2])
+# Align Clear + Image Picker on the left, Capture on the right
+col_btn1, col_img, col_space, col_btn2 = st.columns([2, 1.3, 4.2, 2.5])
 with col_btn1:
     clear_btn = st.button("Clear", on_click=clear_event_text, use_container_width=True, key="clearbtn")
+with col_img:
+    with st.container(key="img_picker_wrap"):
+        uploaded_image = st.file_uploader(
+            image_label,
+            type=["png", "jpg", "jpeg", "webp", "gif"],
+            key=f"event_image_{st.session_state['uploader_key']}",
+            label_visibility="collapsed",
+        )
 with col_btn2:
     submitted = st.button(button_label, use_container_width=True)
+
+if uploaded_image is not None:
+    st.image(uploaded_image, caption=f"Selected picture: {uploaded_image.name}", width=280)
         
 if submitted:
     import time
