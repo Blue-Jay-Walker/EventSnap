@@ -10,14 +10,18 @@ from auth_helper import (
     delete_tokens_cookie,
     check_and_refresh_tokens,
     get_tokens_from_cookie,
+    set_pending_share_cookie,
+    get_pending_share_from_cookie,
+    delete_pending_share_cookie,
 )
+from config_secrets import get_google_oauth_config
 from extractor import extract_event_info
 from calendar_api import get_calendar_service, get_or_create_calendar, add_event_to_calendar
 
 logger = logging.getLogger(__name__)
 
 # --- Mode Resolution & Configuration ---
-APP_VERSION = "5.8"
+APP_VERSION = "6.2"
 app_mode = st.query_params.get("mode", "event")
 
 if app_mode == "apartment":
@@ -29,7 +33,7 @@ if app_mode == "apartment":
     
     BANNER_LEAD = "Think of it as a Pocket where you throw in details about apartment viewings and visits in a separate Google Calendar."
     BANNER_EG = "e.g. an email confirmation with viewing details? a URL from flatfox.ch, homegate.ch, or other listing sites? Just paste it."
-    BANNER_FEAT_2 = "The apartment listing URLs or description text will be sent to OpenAI's API for processing. OpenAI retains API data for up to 30 days for abuse monitoring, but does not use it to train models. Do not paste highly sensitive personal information."
+    BANNER_FEAT_2 = "The apartment listing URLs or description text will be sent to Anthropic's API for processing. Anthropic retains API data for up to 30 days for safety monitoring, and does not use commercial API data to train models. Do not paste highly sensitive personal information."
     BANNER_FEAT_3 = f"It will create a new calendar '{DEFAULT_CALENDAR}' and add viewings, not touching your main Calendar. You can even use a different Google account if you want."
 else:
     APP_NAME = "EventSnap"
@@ -40,7 +44,7 @@ else:
     
     BANNER_LEAD = "Think of it as a Pocket where you throw in infos. about interesting events in a separate Google Calendar."
     BANNER_EG = "e.g. an email with 5 events at your club or uni? a Url from meetup.com or any other website? No Problem, just paste it."
-    BANNER_FEAT_2 = "The event URLs or Text will be sent to OpenAI's API for processing. OpenAI retains API data for up to 30 days for abuse monitoring, but does not use it to train models. Do not paste highly sensitive personal information."
+    BANNER_FEAT_2 = "The event URLs or Text will be sent to Anthropic's API for processing. Anthropic retains API data for up to 30 days for safety monitoring, and does not use commercial API data to train models. Do not paste highly sensitive personal information."
     BANNER_FEAT_3 = f"It will create a new calendar '{DEFAULT_CALENDAR}' and add events, not touching your main Calendar. You can even use a different Google account if you want."
 
 # --- Page Config & Mobile Styling ---
@@ -48,7 +52,7 @@ st.set_page_config(page_title=APP_NAME, page_icon=APP_ICON, layout="centered")
 
 # --- Base URL Resolution & Privacy Policy Routing ---
 try:
-    base_url = st.secrets["google_oauth"]["redirect_uri"]
+    base_url = get_google_oauth_config()["redirect_uri"]
     if "?" in base_url:
         base_url = base_url.split("?")[0]
     if base_url.endswith("/"):
@@ -71,9 +75,9 @@ if st.query_params.get("page") == "privacy":
     
     st.subheader("Public LLM Processing")
     if app_mode == "apartment":
-        st.write(f"The listing URLs or description text you submit will be interpreted by a public LLM, in this case OpenAI. Do not submit highly sensitive personal text.")
+        st.write(f"The listing URLs or description text you submit will be interpreted by a public LLM, in this case Anthropic (Claude). Do not submit highly sensitive personal text.")
     else:
-        st.write(f"The event URLs or Text you submit will be interpreted by a public LLM, in this case OpenAI. Do not submit highly sensitive personal text.")
+        st.write(f"The event URLs or Text you submit will be interpreted by a public LLM, in this case Anthropic (Claude). Do not submit highly sensitive personal text.")
     
     st.subheader("Dedicated Calendar")
     st.write(f"A new calendar named **'{DEFAULT_CALENDAR}'** will be created and used to add items. Your main Calendar remains completely untouched. You can even use a different Google account if you want.")
@@ -194,12 +198,13 @@ if not st.session_state["credentials"] and cookies and "google_tokens" in cookie
                 st.session_state["auth_cookie_log"] = "🍪 Auth cookie refreshed and re-saved."
 
             from auth_helper import SCOPES, TOKEN_URL
+            oauth_cfg = get_google_oauth_config()
             creds = Credentials(
                 token=tokens["access_token"],
                 refresh_token=tokens.get("refresh_token"),
                 token_uri=TOKEN_URL,
-                client_id=st.secrets["google_oauth"]["client_id"],
-                client_secret=st.secrets["google_oauth"]["client_secret"],
+                client_id=oauth_cfg["client_id"],
+                client_secret=oauth_cfg["client_secret"],
                 scopes=tokens.get("scope", "").split() or SCOPES,
             )
             st.session_state["credentials"] = creds
@@ -239,6 +244,50 @@ if "code" in query_params and not st.session_state["credentials"]:
         st.error("Authentication failed. Please try logging in again.")
 
 is_logged_in = st.session_state["credentials"] is not None
+
+# --- Web Share Target Payload Extraction ---
+SHARE_PARAM_KEYS = ("shared_title", "shared_text", "shared_url", "title", "text", "url")
+
+
+def _get_query_str(qp, key: str) -> str:
+    val = qp.get(key, "")
+    if isinstance(val, list):
+        val = val[0] if val else ""
+    return str(val).strip()
+
+
+def _extract_shared_payload(qp) -> str:
+    s_title = _get_query_str(qp, "shared_title") or _get_query_str(qp, "title")
+    s_text = _get_query_str(qp, "shared_text") or _get_query_str(qp, "text")
+    s_url = _get_query_str(qp, "shared_url") or _get_query_str(qp, "url")
+
+    parts = []
+    if s_title and s_title not in s_text:
+        parts.append(s_title)
+    if s_text:
+        parts.append(s_text)
+    if s_url and s_url not in s_text:
+        parts.append(s_url)
+
+    return "\n".join(parts).strip()[:5000]
+
+
+incoming_shared_payload = _extract_shared_payload(st.query_params)
+
+if is_logged_in:
+    # Check if there was a shared payload saved right before OAuth login
+    pending_cookie_raw = cookies.get("pending_share") if cookies else None
+    restored_share = get_pending_share_from_cookie(pending_cookie_raw) if pending_cookie_raw else ""
+
+    effective_share = incoming_shared_payload or restored_share
+    if effective_share:
+        st.session_state["event_text"] = effective_share
+        st.session_state["share_loaded_notice"] = True
+        if restored_share:
+            delete_pending_share_cookie()
+        for k in SHARE_PARAM_KEYS:
+            if k in st.query_params:
+                del st.query_params[k]
 
 # Render toast / status notification if auth cookie log exists
 if "auth_cookie_log" in st.session_state:
@@ -285,6 +334,9 @@ def render_info_banner():
 
 if not is_logged_in:
     render_title()
+    if incoming_shared_payload:
+        set_pending_share_cookie(incoming_shared_payload)
+        st.info("📲 Shared link/details received! Log in below and your shared item will be pre-filled automatically.")
     render_info_banner()
     st.warning("Please log in to your Google Account to capture events.")
 
@@ -327,6 +379,9 @@ with col_logout:
 
 # --- Main App Title ---
 render_title()
+
+if st.session_state.pop("share_loaded_notice", False):
+    st.info("📲 Shared content loaded! Add any extra notes (such as a viewing date/time) if needed, or tap Capture below.")
 
 if "event_text" not in st.session_state:
     st.session_state["event_text"] = ""
@@ -385,22 +440,29 @@ if submitted:
                 # 1. Extract Info
                 details_list = extract_event_info(
                     event_input,
-                    model="gpt-4.1-nano",  # Or "gpt-4o-mini"
+                    model="claude-haiku-5-5",
                 )
                 
-                # Process each extracted event
+                # Process each extracted event with smart calendar routing
+                service = get_calendar_service(st.session_state["credentials"])
+                calendar_id_cache = {}
+
                 for idx, details in enumerate(details_list, start=1):
-                    entry_type = "Viewing" if app_mode == "apartment" else "Event"
+                    is_apartment_entry = (app_mode == "apartment") or (details.category == "Apartment Viewing")
+                    target_calendar = "Apartment Visits" if is_apartment_entry else "Events to Decide"
+                    entry_type = "Viewing" if is_apartment_entry else "Event"
+
                     st.subheader(f"{entry_type} #{idx}")
                     # 3. Save to Calendar for each event
                     try:
-                        service = get_calendar_service(st.session_state["credentials"])
-                        calendar_id = get_or_create_calendar(service, DEFAULT_CALENDAR)
+                        if target_calendar not in calendar_id_cache:
+                            calendar_id_cache[target_calendar] = get_or_create_calendar(service, target_calendar)
+                        calendar_id = calendar_id_cache[target_calendar]
                         event_link = add_event_to_calendar(service, calendar_id, details)
-                        st.success(f"🎉 {entry_type} #{idx} added to '{DEFAULT_CALENDAR}' calendar! [View in Google Calendar]({event_link})")
+                        st.success(f"🎉 {entry_type} #{idx} added to '{target_calendar}' calendar! [View in Google Calendar]({event_link})")
                     except Exception as e:
                         logger.exception(f"Failed to add event #{idx} to calendar.")
-                        st.error(f"Failed to add Event #{idx} to calendar. Please check your Google connection and try again.")
+                        st.error(f"Failed to add {entry_type} #{idx} to calendar. Please check your Google connection and try again.")
                     # Show extracted preview (optional, for UX)
                     with st.expander("Extracted Details", expanded=False):
                         st.json(details.model_dump())

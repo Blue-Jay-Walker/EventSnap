@@ -5,9 +5,10 @@ import pandas as pd
 import streamlit as st
 
 # --- 1. Bootstrap Secrets for CLI Execution ---
-openai_key = os.environ.get("OPENAI_API_KEY")
+anthropic_key = os.environ.get("ANTHROPIC_API_KEY")
+anthropic_workspace_id = os.environ.get("ANTHROPIC_WORKSPACE_ID")
 
-if not openai_key:
+if not anthropic_key or not anthropic_workspace_id:
     # Manually parse secrets.toml to avoid external dependencies or StreamlitSecretNotFoundError
     paths = [
         ".streamlit/secrets.toml",
@@ -23,17 +24,21 @@ if not openai_key:
                             k, v = line.split("=", 1)
                             k = k.strip()
                             v = v.strip().strip('"').strip("'")
-                            if k == "OPENAI_API_KEY":
-                                openai_key = v
-                                break
+                            if k == "ANTHROPIC_API_KEY" and not anthropic_key:
+                                anthropic_key = v
+                            elif k == "ANTHROPIC_WORKSPACE_ID" and not anthropic_workspace_id:
+                                anthropic_workspace_id = v
             except Exception:
                 pass
 
-if openai_key:
-    os.environ["OPENAI_API_KEY"] = openai_key
-    os.environ["STREAMLIT_OPENAI_API_KEY"] = openai_key
+if anthropic_key:
+    os.environ["ANTHROPIC_API_KEY"] = anthropic_key
+    os.environ["STREAMLIT_ANTHROPIC_API_KEY"] = anthropic_key
 else:
-    raise ValueError("⚠️ OPENAI_API_KEY not found in environment variables or secrets.toml.")
+    raise ValueError("⚠️ ANTHROPIC_API_KEY not found in environment variables or secrets.toml.")
+
+if anthropic_workspace_id:
+    os.environ["ANTHROPIC_WORKSPACE_ID"] = anthropic_workspace_id
 
 from extractor import extract_event_info, is_url, scrape_url
 
@@ -96,7 +101,7 @@ TEST_CASES = [
     }
 ]
 
-def run_evaluation(model_name: str = "gpt-4o-2024-08-06"):
+def run_evaluation(model_name: str = "claude-haiku-5-5"):
     """Runs extraction for all test cases and evaluates them using RAGAS."""
     print(f"\n[INFO] Running evaluations using model: {model_name}...")
     
@@ -182,11 +187,11 @@ def run_evaluation(model_name: str = "gpt-4o-2024-08-06"):
         print(f"\n[ERROR] RAGAS evaluation failed: {e}")
 
 if __name__ == "__main__":
-    if not os.environ.get("OPENAI_API_KEY"):
-        print("[WARNING] OPENAI_API_KEY environment variable or secrets.toml not found. Please configure it before running.")
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        print("[WARNING] ANTHROPIC_API_KEY environment variable or secrets.toml not found. Please configure it before running.")
     else:
-        # Compare multiple models
-        models = ["gpt-4o-mini", "gpt-4.1-nano"]
+        # Evaluate current cheapest production model
+        models = ["claude-haiku-5-5"]
         for model in models:
             run_evaluation(model)
             print("\n" + "="*60 + "\n")

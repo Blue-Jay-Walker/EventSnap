@@ -1,13 +1,14 @@
 import streamlit as st
 import requests
 from bs4 import BeautifulSoup
-from openai import OpenAI
+from anthropic import Anthropic
 from pydantic import BaseModel, Field
 from typing import Optional, Literal
 from urllib.parse import urlparse
 import re
 from datetime import datetime, timedelta
 import logging
+from config_secrets import get_anthropic_api_key, get_anthropic_workspace_id
 
 logger = logging.getLogger(__name__)
 
@@ -115,20 +116,34 @@ def scrape_url(url: str) -> str:
 def is_url(text: str) -> bool:
     try:
         result = urlparse(text.strip())
-        return all([result.scheme, result.netloc])
+        return result.scheme in ("http", "https") and bool(result.netloc)
     except Exception:
         return False
+
+
+def extract_urls(text: str) -> list[str]:
+    """Extract all valid HTTP(S) URLs from text, including inline shared links."""
+    raw_matches = re.findall(r"https?://[^\s<>\"']+", text)
+    seen = set()
+    urls = []
+    for match in raw_matches:
+        cleaned_url = match.rstrip(".,;:!?)")
+        if is_url(cleaned_url) and cleaned_url not in seen:
+            seen.add(cleaned_url)
+            urls.append(cleaned_url)
+    return urls
+
 
 class EventDetailsList(BaseModel):
     events: list[EventDetails]
 
-def extract_event_info(input_text: str, model: str = "gpt-4.1-nano"):  # Or "gpt-4o-mini"
-    """Extract event details using OpenAI.
+
+def extract_event_info(input_text: str, model: str = "claude-haiku-5-5"):
+    """Extract event details using Anthropic Claude.
     Returns list[EventDetails].
     Scrapes URLs and combines them with any accompanying text for unified LLM extraction."""
-    # Find all URLs in the input
-    lines = [ln.strip() for ln in input_text.splitlines() if ln.strip()]
-    urls = [ln for ln in lines if is_url(ln)]
+    # Find all URLs in the input (both standalone lines and inline mobile shares)
+    urls = extract_urls(input_text)
 
     # Limit to maximum 3 URLs per request to prevent token/request abuse
     if len(urls) > 3:
@@ -178,16 +193,24 @@ def extract_event_info(input_text: str, model: str = "gpt-4.1-nano"):  # Or "gpt
     
     system_prompt = build_prompt()
     try:
-        client = OpenAI(api_key=st.secrets["OPENAI_API_KEY"])
-        completion = client.beta.chat.completions.parse(
+        workspace_id = get_anthropic_workspace_id()
+        client_kwargs = {"api_key": get_anthropic_api_key()}
+        if workspace_id:
+            client_kwargs["default_headers"] = {"anthropic-workspace-id": workspace_id}
+        client = Anthropic(**client_kwargs)
+        response = client.messages.parse(
             model=model,
+            max_tokens=4096,
+            system=system_prompt,
             messages=[
-                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": combined_content}
             ],
-            response_format=EventDetailsList,
+            output_format=EventDetailsList,
+            thinking={"type": "disabled"},
         )
-        details_list = completion.choices[0].message.parsed.events
+        if response.parsed_output is None:
+            raise ValueError("LLM returned no structured event output.")
+        details_list = response.parsed_output.events
         
         # Ensure source_url is populated and calculate default end times if missing
         for details in details_list:

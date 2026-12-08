@@ -1,0 +1,23 @@
+# Never copy local secrets or virtual environments into container images
+.streamlit/
+secrets.toml
+.env
+check_secrets.py
+linkedin_post.txt
+eval_framework.py
+test_cases.md
+
+venv/
+.venv/
+env/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+.git/
+.gitignore
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

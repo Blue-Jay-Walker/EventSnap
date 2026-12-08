@@ -10,6 +10,7 @@ import hmac
 import time
 from cryptography.fernet import Fernet
 from google.oauth2.credentials import Credentials
+from config_secrets import get_google_oauth_config
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +27,7 @@ TOKEN_URL = "https://oauth2.googleapis.com/token"
 
 def generate_secure_state(mode: str) -> str:
     """Generate a cryptographically signed state parameter to prevent CSRF statelessly."""
-    client_secret = st.secrets["google_oauth"]["client_secret"]
+    client_secret = get_google_oauth_config()["client_secret"]
     timestamp = int(time.time())
     random_part = secrets.token_urlsafe(16)
     payload = f"{random_part}__mode_{mode}__time_{timestamp}"
@@ -43,7 +44,7 @@ def verify_secure_state(state: str) -> tuple[bool, str]:
         if not state:
             return False, "event"
             
-        client_secret = st.secrets["google_oauth"]["client_secret"]
+        client_secret = get_google_oauth_config()["client_secret"]
         
         # Split payload and signature
         if "__sig_" not in state:
@@ -79,8 +80,9 @@ def verify_secure_state(state: str) -> tuple[bool, str]:
 
 def get_login_url(mode: str = "event") -> str:
     """Build the Google OAuth authorization URL."""
-    client_id = st.secrets["google_oauth"]["client_id"]
-    redirect_uri = st.secrets["google_oauth"]["redirect_uri"]
+    oauth_cfg = get_google_oauth_config()
+    client_id = oauth_cfg["client_id"]
+    redirect_uri = oauth_cfg["redirect_uri"]
 
     state = generate_secure_state(mode)
     st.session_state["oauth_state"] = state
@@ -105,11 +107,12 @@ def exchange_code(code: str, returned_state: str = None) -> Credentials:
         logger.warning("OAuth state verification failed — possible CSRF attempt or expired session.")
         raise ValueError("Authentication failed: OAuth state mismatch or expired login session. Please try logging in again.")
 
+    oauth_cfg = get_google_oauth_config()
     data = {
         "code": code,
-        "client_id": st.secrets["google_oauth"]["client_id"],
-        "client_secret": st.secrets["google_oauth"]["client_secret"],
-        "redirect_uri": st.secrets["google_oauth"]["redirect_uri"],
+        "client_id": oauth_cfg["client_id"],
+        "client_secret": oauth_cfg["client_secret"],
+        "redirect_uri": oauth_cfg["redirect_uri"],
         "grant_type": "authorization_code",
     }
 
@@ -125,8 +128,8 @@ def exchange_code(code: str, returned_state: str = None) -> Credentials:
         token=tokens["access_token"],
         refresh_token=tokens.get("refresh_token"),
         token_uri=TOKEN_URL,
-        client_id=st.secrets["google_oauth"]["client_id"],
-        client_secret=st.secrets["google_oauth"]["client_secret"],
+        client_id=oauth_cfg["client_id"],
+        client_secret=oauth_cfg["client_secret"],
         scopes=granted_scopes or SCOPES,
     )
 
@@ -136,9 +139,10 @@ def exchange_code(code: str, returned_state: str = None) -> Credentials:
 
 def refresh_access_token(refresh_token: str) -> dict:
     """Refresh an expired Google access token using a refresh token."""
+    oauth_cfg = get_google_oauth_config()
     data = {
-        "client_id": st.secrets["google_oauth"]["client_id"],
-        "client_secret": st.secrets["google_oauth"]["client_secret"],
+        "client_id": oauth_cfg["client_id"],
+        "client_secret": oauth_cfg["client_secret"],
         "refresh_token": refresh_token,
         "grant_type": "refresh_token",
     }
@@ -173,7 +177,7 @@ def _get_fernet() -> Fernet:
     """Derive a Fernet key from the OAuth client_secret using SHA-256.
     Fernet provides AES-128-CBC encryption + HMAC-SHA256 authentication.
     """
-    secret = st.secrets["google_oauth"]["client_secret"].encode()
+    secret = get_google_oauth_config()["client_secret"].encode()
     key = base64.urlsafe_b64encode(hashlib.sha256(secret).digest())
     return Fernet(key)
 
@@ -255,3 +259,45 @@ def encrypt_tokens(tokens: dict) -> str:
     """Encrypt a tokens dict to a URL-safe string for cookie storage."""
     import json
     return _encrypt(json.dumps(tokens))
+
+
+def set_pending_share_cookie(shared_text: str):
+    """Temporarily store shared payload in an encrypted 10-minute cookie across OAuth redirect."""
+    if not shared_text:
+        return
+    try:
+        encrypted_val = _encrypt(shared_text[:4000])
+        components.html(f"""
+        <script>
+        const cookieStr = "pending_share=" + encodeURIComponent('{encrypted_val}') + "; path=/; max-age=600; SameSite=Lax; Secure";
+        try {{ window.parent.document.cookie = cookieStr; }} catch(e) {{}}
+        try {{ document.cookie = cookieStr; }} catch(e) {{}}
+        </script>
+        """, height=1)
+    except Exception as e:
+        logger.warning(f"Failed to set pending_share cookie: {e}")
+
+
+def get_pending_share_from_cookie(cookie_val: str) -> str:
+    """Decrypt pending shared text from temporary cookie."""
+    if not cookie_val:
+        return ""
+    try:
+        cookie_decoded = urllib.parse.unquote(cookie_val)
+        return _decrypt(cookie_decoded)
+    except Exception:
+        return ""
+
+
+def delete_pending_share_cookie():
+    """Delete the temporary pending_share cookie."""
+    try:
+        components.html("""
+        <script>
+        const cookieStr = "pending_share=; path=/; max-age=0; SameSite=Lax; Secure";
+        try { window.parent.document.cookie = cookieStr; } catch(e) {}
+        try { document.cookie = cookieStr; } catch(e) {}
+        </script>
+        """, height=1)
+    except Exception:
+        pass
