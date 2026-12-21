@@ -42,7 +42,7 @@ if not logging.getLogger().handlers:
 logger.setLevel(logging.INFO)
 
 # --- Configuration ---
-APP_VERSION = "8.2"
+APP_VERSION = "8.4"
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 RATE_LIMIT_COOLDOWN_SECONDS = 3
 RATE_LIMIT_DAILY_MAX = 30
@@ -61,10 +61,11 @@ SUBTITLE = f"Capture interesting events directly to your calendar. · v{APP_VERS
 BANNER_LEAD = "Think of it as a Pocket where you throw in info about interesting events in a separate Google Calendar."
 BANNER_EG = "e.g. an email with 5 events at your club or uni, a URL from meetup.com, or a photo/screenshot of a flyer or poster? Just paste or upload it."
 BANNER_FEAT_2 = (
-    "Event URLs (fetched by our server), text, and uploaded images are processed by a third-party AI service "
-    "(Anthropic API). Anthropic retains API data for up to 30 days for safety monitoring and does not use "
-    'commercial API data to train models (<a href="https://www.anthropic.com/legal/privacy" target="_blank" '
-    'rel="noopener noreferrer" style="color: #4285F4;">Anthropic Privacy Policy</a>). '
+    "Event URLs (fetched by our server), event text, and uploaded images are sent to a third-party AI service "
+    "(Anthropic API). Anthropic may temporarily save these submitted URLs, event texts, and images under the API "
+    "key owner's account (for up to 30 days for safety monitoring) and does not use commercial API data to train "
+    'models (<a href="https://www.anthropic.com/legal/privacy" target="_blank" '
+    'rel="noopener noreferrer" style="color: #3B82F6;">Anthropic Privacy Policy</a>). '
     "Do not submit highly sensitive personal information."
 )
 BANNER_FEAT_3 = (
@@ -119,11 +120,13 @@ if st.query_params.get("page") == "privacy":
 
     st.subheader("Third-Party AI Processing")
     st.markdown(
-        "In both Google Calendar mode and Guest `.iCAL` mode, the URLs, text, and **uploaded images** you submit are "
-        "processed by a third-party AI service (**Anthropic API**). Anthropic retains commercial API data for up to "
-        "30 days for safety monitoring and does not use commercial API data to train models. See "
+        "In both Google Calendar mode and Guest `.iCAL` mode, the **uploaded URLs** (and their scraped page content), "
+        "**event texts**, and **uploaded images** you submit are sent to a third-party AI service (**Anthropic API**). "
+        "Anthropic may retain and save these submitted URLs, event texts, and images associated with the **API key "
+        "owner's account** (typically for up to 30 days for trust and safety monitoring), though Anthropic does not "
+        "use commercial API data to train its models. See "
         "[Anthropic's Privacy Policy](https://www.anthropic.com/legal/privacy) for full details. "
-        "Do not submit highly sensitive personal information."
+        "Please do not submit confidential or highly sensitive personal information."
     )
 
     st.subheader("Server-Side URL Fetching")
@@ -171,8 +174,14 @@ if st.query_params.get("page") == "tos":
     st.subheader("2. No Automated Requests")
     st.write("Automated scripts, bots, or scrape attempts designed to query the application's extraction endpoints directly are strictly prohibited.")
 
-    st.subheader("3. Disclaimer of Liability")
-    st.write("This tool is provided 'as is' without warranties of any kind. You are responsible for the content you submit and the permissions granted to access your Google Calendar account.")
+    st.subheader("3. Disclaimer of Liability & No Warranties")
+    st.write(
+        "This is experimental software provided free of charge on an \"as is\" and \"as available\" basis, with no "
+        "warranties, guarantees, or claims whatsoever (express or implied), including accuracy, availability, or "
+        "fitness for any particular purpose. The author assumes no liability for missed events, incorrect extractions, "
+        "or service interruptions. You are solely responsible for verifying extracted calendar details, the content "
+        "you submit, and any permissions granted to your Google Calendar account."
+    )
 
     st.write("---")
     st.info("You can close this tab to return to the app.")
@@ -694,8 +703,6 @@ if "code" in query_params and not st.session_state["credentials"]:
 
         # Clean ?code=&state= from the address bar
         st.query_params.clear()
-        if redirect_mode == "apartment":
-            st.query_params["mode"] = "apartment"
 
         # Delete single-use PKCE cookie and store encrypted session cookie without forcing rerun
         delete_pkce_cookie()
@@ -810,11 +817,16 @@ def render_info_banner():
     st.markdown(
         f"""
         <div class="app-footer">
-            <a href="{safe_privacy_url}" target="_blank" rel="noopener noreferrer">Privacy Policy</a>
-            &nbsp;·&nbsp;
-            <a href="{safe_tos_url}" target="_blank" rel="noopener noreferrer">Terms of Service</a>
-            &nbsp;·&nbsp;
-            v{html.escape(APP_VERSION)}
+            <div>
+                <a href="{safe_privacy_url}" target="_blank" rel="noopener noreferrer">Privacy Policy</a>
+                &nbsp;·&nbsp;
+                <a href="{safe_tos_url}" target="_blank" rel="noopener noreferrer">Terms of Service</a>
+                &nbsp;·&nbsp;
+                v{html.escape(APP_VERSION)}
+            </div>
+            <div style="margin-top: 0.45rem; font-size: 0.74rem; opacity: 0.85;">
+                Experimental software provided free of charge on an &ldquo;as is&rdquo; basis with no warranties or claims whatsoever.
+            </div>
         </div>
         """,
         unsafe_allow_html=True,

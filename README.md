@@ -100,5 +100,10 @@ gcloud run deploy eventsnap `
 
 ---
 
+## ⚠️ Disclaimer
+This is experimental software provided free of charge on an "as is" basis with no warranties or claims whatsoever. Always verify extracted event details before relying on them.
+
+---
+
 ## 📄 License
 This project is licensed under the MIT License.
