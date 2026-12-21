@@ -33,7 +33,7 @@ from calendar_api import (
 logger = logging.getLogger(__name__)
 
 # --- Mode Resolution & Configuration ---
-APP_VERSION = "6.7"
+APP_VERSION = "6.8"
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 RATE_LIMIT_COOLDOWN_SECONDS = 5
 RATE_LIMIT_DAILY_MAX = 30
@@ -416,6 +416,10 @@ if "code" in query_params and not st.session_state["credentials"]:
         if tokens:
             set_tokens_cookie(tokens)
             st.session_state["auth_cookie_log"] = "✅ Signed in with Google."
+    except ValueError as exc:
+        logger.warning(f"Authentication failed during code exchange: {exc}")
+        delete_pkce_cookie()
+        st.error(f"Authentication failed: {exc}")
     except Exception:
         logger.exception("Authentication failed during code exchange.")
         delete_pkce_cookie()

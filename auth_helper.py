@@ -4,6 +4,7 @@ import hashlib
 import logging
 import json
 import re
+import threading
 from typing import Optional
 import urllib.parse
 import requests
@@ -104,16 +105,62 @@ def _pkce_challenge(verifier: str) -> str:
     )
 
 
+def _cookie_security_attrs() -> str:
+    """Use Secure flag on HTTPS deployments; omit on local http://localhost."""
+    try:
+        redirect_uri = get_google_oauth_config().get("redirect_uri", "")
+        if redirect_uri.startswith("http://"):
+            return "SameSite=Lax"
+    except Exception:
+        pass
+    return "SameSite=Lax; Secure"
+
+
+@st.cache_resource
+def _get_pkce_store() -> dict:
+    """Process-wide single-use PKCE verifier store (immune to iframe cookie blocking)."""
+    return {"lock": threading.Lock(), "entries": {}}
+
+
+def _save_pkce_verifier(nonce: str, verifier: str) -> None:
+    store = _get_pkce_store()
+    now = time.time()
+    with store["lock"]:
+        entries = store["entries"]
+        expired = [k for k, (_, exp) in entries.items() if exp <= now]
+        for k in expired:
+            del entries[k]
+        if len(entries) >= 500:
+            oldest_key = min(entries, key=lambda k: entries[k][1])
+            del entries[oldest_key]
+        entries[nonce] = (verifier, now + PKCE_COOKIE_MAX_AGE)
+
+
+def _pop_pkce_verifier(nonce: str) -> Optional[str]:
+    if not nonce:
+        return None
+    store = _get_pkce_store()
+    now = time.time()
+    with store["lock"]:
+        entries = store["entries"]
+        item = entries.pop(nonce, None)
+        if not item:
+            return None
+        verifier, expires_at = item
+        return verifier if expires_at > now else None
+
+
 def _set_cookie(name: str, value: str, max_age: int) -> None:
-    """Write a cookie to the browser via JavaScript (SameSite=Lax; Secure)."""
+    """Write a cookie to the browser via JavaScript."""
     if not _VALID_COOKIE_NAME_RE.match(name):
         raise ValueError("Invalid cookie name")
     js_name = json.dumps(name)
     js_val = json.dumps(value)
+    sec_attrs = _cookie_security_attrs()
     components.html(
         f"""
         <script>
-        const cookieStr = {js_name} + "=" + encodeURIComponent({js_val}) + "; path=/; max-age={int(max_age)}; SameSite=Lax; Secure";
+        const cookieStr = {js_name} + "=" + encodeURIComponent({js_val}) + "; path=/; max-age={int(max_age)}; {sec_attrs}";
         try {{ window.parent.document.cookie = cookieStr; }} catch(e) {{}}
         try {{ document.cookie = cookieStr; }} catch(e) {{}}
         </script>
@@ -124,13 +171,14 @@ def _set_cookie(name: str, value: str, max_age: int) -> None:
 
 def _delete_cookies(names: list[str]) -> None:
     """Delete one or more browser cookies in a single JS execution."""
+    sec_attrs = _cookie_security_attrs()
     lines = []
     for name in names:
         if not _VALID_COOKIE_NAME_RE.match(name):
             raise ValueError("Invalid cookie name")
         js_name = json.dumps(name)
         lines.append(
-            f'{{ const c = {js_name} + "=; path=/; max-age=0; SameSite=Lax; Secure"; '
+            f'{{ const c = {js_name} + "=; path=/; max-age=0; {sec_attrs}"; '
             f'try {{ window.parent.document.cookie = c; }} catch(e) {{}} '
             f'try {{ document.cookie = c; }} catch(e) {{}} }}'
         )
@@ -197,6 +245,7 @@ def get_login_url(mode: str = "event") -> str:
     redirect_uri = oauth_cfg["redirect_uri"]
 
     state = generate_secure_state(safe_mode)
+    state_nonce = state.split("__", 1)[0]
 
     # Reuse verifier within the same pre-login session so reruns stay consistent with the cookie
     verifier = st.session_state.get("oauth_pkce_verifier")
@@ -206,6 +255,8 @@ def get_login_url(mode: str = "event") -> str:
     else:
         challenge = _pkce_challenge(verifier)
 
+    # Save PKCE verifier both server-side (immune to iframe cookie blocking) and in encrypted cookie (multi-instance fallback)
+    _save_pkce_verifier(state_nonce, verifier)
     set_pkce_cookie(verifier)
 
     params = {
@@ -232,21 +283,24 @@ def exchange_code(
     is_valid, mode = verify_secure_state(returned_state)
     if not is_valid:
         logger.warning("OAuth state verification failed — possible CSRF attempt or expired session.")
-        raise ValueError("Authentication failed: invalid or expired login session.")
+        raise ValueError("Invalid or expired OAuth state. Please try logging in again.")
 
-    if not pkce_cookie:
-        logger.warning("OAuth PKCE cookie missing — possible login CSRF or cookies blocked.")
-        raise ValueError("Login session not found. Please log in again.")
+    state_nonce = returned_state.split("__", 1)[0] if isinstance(returned_state, str) else ""
+    verifier = _pop_pkce_verifier(state_nonce)
 
-    try:
-        verifier = _decrypt(
-            urllib.parse.unquote(pkce_cookie),
-            purpose=PURPOSE_PKCE_COOKIE,
-            ttl=PKCE_COOKIE_MAX_AGE,
-        )
-    except Exception:
-        logger.warning("OAuth PKCE cookie could not be decrypted or expired.")
-        raise ValueError("Login session expired or invalid. Please log in again.")
+    if not verifier:
+        if not pkce_cookie:
+            logger.warning("OAuth PKCE verifier not found in server store or browser cookie.")
+            raise ValueError("Login session expired or cookies were blocked. Please click Log In again.")
+        try:
+            verifier = _decrypt(
+                urllib.parse.unquote(pkce_cookie),
+                purpose=PURPOSE_PKCE_COOKIE,
+                ttl=PKCE_COOKIE_MAX_AGE,
+            )
+        except Exception:
+            logger.warning("OAuth PKCE cookie could not be decrypted or expired.")
+            raise ValueError("Login session expired or invalid. Please click Log In again.")
 
     oauth_cfg = get_google_oauth_config()
     data = {
@@ -259,7 +313,16 @@ def exchange_code(
     }
 
     response = requests.post(TOKEN_URL, data=data, timeout=30)
-    response.raise_for_status()
+    if not response.ok:
+        err_code = "unknown_error"
+        try:
+            err_json = response.json()
+            err_code = err_json.get("error", err_code)
+            err_desc = err_json.get("error_description", "")
+            logger.warning(f"Google OAuth token exchange failed ({response.status_code}): {err_code} - {err_desc}")
+        except Exception:
+            logger.warning(f"Google OAuth token exchange failed ({response.status_code}).")
+        raise ValueError(f"Google OAuth rejected the login ({err_code}). Check your redirect_uri and OAuth credentials.")
     tokens = response.json()
     tokens["expiry_timestamp"] = time.time() + tokens.get("expires_in", 3600)
 
