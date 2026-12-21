@@ -36,11 +36,13 @@ PURPOSE_TOKENS_COOKIE = b"eventsnap:cookie:google_tokens"
 PURPOSE_PKCE_COOKIE = b"eventsnap:cookie:oauth_pkce"
 PURPOSE_PENDING_SHARE = b"eventsnap:cookie:pending_share"
 PURPOSE_RATE_LIMIT = b"eventsnap:rate-limit"
+PURPOSE_DEVICE_ID = b"eventsnap:cookie:device_id"
 
 # Cookie lifetimes (enforced both via browser max-age and server-side Fernet TTL)
 TOKENS_COOKIE_MAX_AGE = 8 * 3600   # 8 hours
 PKCE_COOKIE_MAX_AGE = 900          # 15 minutes
 PENDING_SHARE_COOKIE_MAX_AGE = 600 # 10 minutes
+DEVICE_ID_COOKIE_MAX_AGE = 30 * 86400  # 30 days
 STATE_MAX_AGE = 900                # 15 minutes
 STATE_MAX_FUTURE_SKEW = 60         # 1 minute clock-skew tolerance
 
@@ -494,3 +496,28 @@ def delete_pending_share_cookie() -> None:
         _delete_cookies(["pending_share"])
     except Exception:
         pass
+
+
+def get_or_issue_guest_device_id(existing_cookie: Optional[str]) -> str:
+    """Return a stable, tamper-proof device ID for guest rate limiting (backed by an encrypted 30-day cookie)."""
+    if existing_cookie:
+        try:
+            decoded = urllib.parse.unquote(existing_cookie)
+            device_id = _decrypt(decoded, purpose=PURPOSE_DEVICE_ID, ttl=DEVICE_ID_COOKIE_MAX_AGE)
+            if device_id:
+                return device_id
+        except Exception:
+            pass
+
+    session_dev_id = st.session_state.get("guest_device_id")
+    if not session_dev_id:
+        session_dev_id = secrets.token_hex(16)
+        st.session_state["guest_device_id"] = session_dev_id
+
+    try:
+        encrypted_val = _encrypt(session_dev_id, purpose=PURPOSE_DEVICE_ID)
+        _set_cookie("eventsnap_device_id", encrypted_val, max_age=DEVICE_ID_COOKIE_MAX_AGE)
+    except Exception as e:
+        logger.warning(f"Failed to set guest device_id cookie: {e}")
+
+    return session_dev_id

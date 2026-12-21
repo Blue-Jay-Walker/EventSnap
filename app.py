@@ -24,6 +24,7 @@ from auth_helper import (
     get_pending_share_from_cookie,
     delete_pending_share_cookie,
     hash_user_identifier,
+    get_or_issue_guest_device_id,
 )
 from config_secrets import get_google_oauth_config
 from extractor import ImageValidationError, extract_event_result, inspect_image, make_preview_image
@@ -38,10 +39,12 @@ from ical_helper import generate_ics, build_ics_filename
 logger = logging.getLogger(__name__)
 
 # --- Mode Resolution & Configuration ---
-APP_VERSION = "7.3"
+APP_VERSION = "7.4"
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 RATE_LIMIT_COOLDOWN_SECONDS = 5
 RATE_LIMIT_DAILY_MAX = 30
+GUEST_RATE_LIMIT_MAX_REQUESTS = 3
+GUEST_RATE_LIMIT_WINDOW_SECONDS = 10 * 60  # 10 minutes
 
 raw_mode = st.query_params.get("mode", "event")
 if isinstance(raw_mode, list):
@@ -171,7 +174,8 @@ if st.query_params.get("page") == "tos":
     st.markdown("- **Image Upload Limit:** Uploaded images are capped at **10 MB** and **65 megapixels**.")
     st.markdown("- **Scraping Limits:** A maximum of **3 listing/event URLs** will be processed per capture submission.")
     st.markdown(f"- **Rate Limiting:** A minimum cooldown period of **{RATE_LIMIT_COOLDOWN_SECONDS} seconds** is enforced between consecutive capture submissions.")
-    st.markdown(f"- **Daily Account Limit:** Accounts are limited to **{RATE_LIMIT_DAILY_MAX} capture requests per day** (UTC, tracked in-memory per server instance).")
+    st.markdown(f"- **Daily Account Limit:** Signed-in accounts are limited to **{RATE_LIMIT_DAILY_MAX} capture requests per day** (UTC, tracked in-memory per server instance).")
+    st.markdown(f"- **Guest (`.iCAL`) Limit:** Unauthenticated devices are limited to **{GUEST_RATE_LIMIT_MAX_REQUESTS} extractions per 10 minutes**.")
 
     st.subheader("2. No Automated Requests")
     st.write("Automated scripts, bots, or scrape attempts designed to query the application's extraction endpoints directly are strictly prohibited.")
@@ -255,10 +259,67 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 
-# --- Process-Wide Per-Account Rate Limit Store ---
+# --- Process-Wide Per-Account & Guest Device Rate Limit Store ---
 @st.cache_resource
 def _get_rate_limit_store():
-    return {"lock": threading.Lock(), "usage": {}}
+    return {"lock": threading.Lock(), "usage": {}, "guest_windows": {}}
+
+
+def _resolve_guest_device_keys(cookies_obj) -> list[str]:
+    """Return one or more hashed identifiers (device cookie + client IP if present) for guest rate limiting."""
+    keys = []
+    raw_dev_cookie = cookies_obj.get("eventsnap_device_id") if cookies_obj else None
+    device_id = get_or_issue_guest_device_id(raw_dev_cookie)
+    keys.append(f"guest_dev:{hash_user_identifier(device_id)}")
+
+    try:
+        headers = getattr(st, "context", None) and getattr(st.context, "headers", None)
+        if headers:
+            xff = headers.get("X-Forwarded-For") or headers.get("x-forwarded-for") or ""
+            x_real = headers.get("X-Real-Ip") or headers.get("x-real-ip") or ""
+            client_ip = (xff.split(",")[0].strip() if xff else "") or x_real.strip()
+            if client_ip:
+                keys.append(f"guest_ip:{hash_user_identifier(client_ip)}")
+    except Exception:
+        pass
+    return keys
+
+
+def _check_and_record_guest_rate_limit(guest_keys: list[str]):
+    """Enforce sliding-window limit (max 3 extractions per 10 minutes per device) for unauthenticated users."""
+    store = _get_rate_limit_store()
+    now = time.monotonic()
+    cutoff = now - GUEST_RATE_LIMIT_WINDOW_SECONDS
+
+    with store["lock"]:
+        windows = store.setdefault("guest_windows", {})
+        # Prune expired timestamps globally to keep memory bounded
+        empty_keys = []
+        for k, ts_list in windows.items():
+            fresh = [t for t in ts_list if t > cutoff]
+            if fresh:
+                windows[k] = fresh
+            else:
+                empty_keys.append(k)
+        for k in empty_keys:
+            del windows[k]
+
+        # Reject if any identifier for this device has already hit the 3-per-10-min cap
+        for k in guest_keys:
+            recent = windows.get(k, [])
+            if len(recent) >= GUEST_RATE_LIMIT_MAX_REQUESTS:
+                wait_secs = max(1, int(GUEST_RATE_LIMIT_WINDOW_SECONDS - (now - recent[0])) + 1)
+                mins, secs = divmod(wait_secs, 60)
+                wait_str = f"{mins}m {secs}s" if mins else f"{secs}s"
+                return (
+                    f"🕒 Guest limit reached (maximum {GUEST_RATE_LIMIT_MAX_REQUESTS} extractions per 10 minutes "
+                    f"without logging in). Please wait **{wait_str}**, or click **Switch to Google Login** above."
+                )
+
+        # Record timestamp BEFORE calling Anthropic so failed/abusive requests still count
+        for k in guest_keys:
+            windows.setdefault(k, []).append(now)
+        return None
 
 
 def _resolve_user_rate_key(credentials) -> str:
@@ -589,7 +650,9 @@ else:
     logout_clicked = False
     col_guest_info, col_guest_login = st.columns([7, 4])
     with col_guest_info:
-        st.caption("📅 **Guest `.iCAL` Mode** (not signed in — downloads `.ics` file)")
+        st.caption(
+            f"📅 **Guest `.iCAL` Mode** (no Google login · up to {GUEST_RATE_LIMIT_MAX_REQUESTS} extractions / 10 min)"
+        )
     with col_guest_login:
         try:
             login_url = get_login_url(app_mode)
@@ -740,7 +803,14 @@ if submitted:
     elif image_error:
         st.error(f"❌ Cannot extract: {image_error}")
     else:
-        # Per-account cooldown + daily capture limit (checked and recorded before calling Anthropic)
+        # Rate limiting (checked and recorded before calling Anthropic)
+        if is_ical_guest:
+            guest_keys = _resolve_guest_device_keys(cookies)
+            guest_limit_error = _check_and_record_guest_rate_limit(guest_keys)
+            if guest_limit_error:
+                st.error(guest_limit_error)
+                st.stop()
+
         user_rate_key = _resolve_user_rate_key(st.session_state["credentials"])
         rate_limit_error = _check_and_record_rate_limit(user_rate_key)
         if rate_limit_error:
