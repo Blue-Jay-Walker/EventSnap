@@ -11,22 +11,29 @@
         p { margin-bottom: 1rem; }
         ul { margin-bottom: 1rem; padding-left: 1.5rem; }
         li { margin-bottom: 0.5rem; }
+        a { color: #4285F4; }
     </style>
 </head>
 <body>
-    <h1>Privacy Policy for EventSnap</h1>
+    <h1>Privacy Policy for EventSnap &amp; HomeSnap</h1>
     <p>This application is designed with privacy and security in mind. Please review how your data is handled below:</p>
-    
-    <h2>No Data Storage</h2>
-    <p>The App does not store any data. The events are stored directly in YOUR Google calendar. Login is handled securely by Google Login (OAuth).</p>
-    
-    <h2>Public LLM Processing</h2>
-    <p>The event URLs or Text you submit will be interpreted by a public LLM, in this case Anthropic (Claude). Do not submit highly sensitive personal text.</p>
-    
-    <h2>Dedicated Calendar</h2>
-    <p>A new calendar named <strong>"Events to Decide"</strong> will be created and used to add events. Your main Calendar remains completely untouched. You can even use a different Google account if you want.</p>
-    
+
+    <h2>Data Storage &amp; Browser Cookies</h2>
+    <p>The app has no database and keeps no copy of your events. Your events are stored directly in YOUR Google Calendar. Login is handled securely by Google OAuth, and your encrypted Google sign-in token is kept in a browser cookie for up to 8 hours. Clicking <strong>Log Out</strong> removes it and revokes access with Google.</p>
+
+    <h2>Third-Party AI Processing</h2>
+    <p>The URLs, text, and <strong>uploaded images</strong> you submit are processed by a third-party AI service (<strong>Anthropic API</strong>). Anthropic retains commercial API data for up to 30 days for safety monitoring and does not use commercial API data to train models. Review <a href="https://www.anthropic.com/legal/privacy" target="_blank" rel="noopener noreferrer">Anthropic's Privacy Policy</a> for details. Do not submit highly sensitive personal information.</p>
+
+    <h2>Server-Side URL Fetching</h2>
+    <p>URLs you paste are fetched by our server to read the event or apartment listing details.</p>
+
+    <h2>Dedicated Calendar &amp; Permissions</h2>
+    <p>A new calendar named <strong>"Events to Decide"</strong> (or <strong>"Apartment Visits"</strong> for apartment viewings) will be created and used to add items. Your main Calendar remains completely untouched. The app can read the <em>names</em> of your calendars to find its own. You can even use a different Google account if you want.</p>
+
+    <h2>Hosting &amp; Technical Logs</h2>
+    <p>The app may be hosted on Streamlit Community Cloud (which sets its own analytics cookies and keeps technical logs) or Google Cloud Run (which keeps standard HTTP technical logs). The app itself logs only error messages.</p>
+
     <h2>Full Control</h2>
-    <p>You can revoke the permissions from your Google account anytime for EventSnap via your Google Account settings.</p>
+    <p>You can log out anytime or revoke permissions for EventSnap via your Google Account settings.</p>
 </body>
 </html>

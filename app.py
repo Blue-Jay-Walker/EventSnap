@@ -1,28 +1,47 @@
 import streamlit as st
-import base64
-import os
+import html
 import logging
+import secrets
+import threading
+import time
+from datetime import datetime, timezone
+from urllib.parse import urlparse
 from auth_helper import (
     get_login_url,
     exchange_code,
     revoke_token,
     set_tokens_cookie,
     delete_tokens_cookie,
+    delete_pkce_cookie,
+    clear_all_auth_cookies,
     check_and_refresh_tokens,
     get_tokens_from_cookie,
     set_pending_share_cookie,
     get_pending_share_from_cookie,
     delete_pending_share_cookie,
+    hash_user_identifier,
 )
 from config_secrets import get_google_oauth_config
-from extractor import extract_event_info
-from calendar_api import get_calendar_service, get_or_create_calendar, add_event_to_calendar
+from extractor import ImageValidationError, extract_event_result, inspect_image
+from calendar_api import (
+    get_calendar_service,
+    get_primary_calendar_id,
+    get_or_create_calendar,
+    add_event_to_calendar,
+)
 
 logger = logging.getLogger(__name__)
 
 # --- Mode Resolution & Configuration ---
-APP_VERSION = "6.5"
-app_mode = st.query_params.get("mode", "event")
+APP_VERSION = "6.7"
+MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
+RATE_LIMIT_COOLDOWN_SECONDS = 5
+RATE_LIMIT_DAILY_MAX = 30
+
+raw_mode = st.query_params.get("mode", "event")
+if isinstance(raw_mode, list):
+    raw_mode = raw_mode[0] if raw_mode else "event"
+app_mode = "apartment" if raw_mode == "apartment" else "event"
 
 if app_mode == "apartment":
     APP_NAME = "HomeSnap"
@@ -30,33 +49,58 @@ if app_mode == "apartment":
     DEFAULT_CALENDAR = "Apartment Visits"
     TEXT_PLACEHOLDER = "e.g. Viewing on Friday July 3rd at 6pm, rent is 2200 CHF at Bahnhofstrasse 10\nOR\nhttps://flatfox.ch/..."
     SUBTITLE = f"Capture apartment search viewings directly to your calendar. · v{APP_VERSION}"
-    
+
     BANNER_LEAD = "Think of it as a Pocket where you throw in details about apartment viewings and visits in a separate Google Calendar."
     BANNER_EG = "e.g. an email confirmation with viewing details, a URL from flatfox.ch or homegate.ch, or a screenshot/photo of a listing? Just paste or upload it."
-    BANNER_FEAT_2 = "The apartment listing URLs, description text, or uploaded pictures will be sent to Anthropic's API for processing. Anthropic retains API data for up to 30 days for safety monitoring, and does not use commercial API data to train models. Do not submit highly sensitive personal information."
-    BANNER_FEAT_3 = f"It will create a new calendar '{DEFAULT_CALENDAR}' and add viewings, not touching your main Calendar. You can even use a different Google account if you want."
+    BANNER_FEAT_2 = (
+        "Apartment listing URLs (fetched by our server), description text, and uploaded images are processed by a "
+        "third-party AI service (Anthropic API). Anthropic retains API data for up to 30 days for safety monitoring "
+        'and does not use commercial API data to train models (<a href="https://www.anthropic.com/legal/privacy" '
+        'target="_blank" rel="noopener noreferrer" style="color: #4285F4;">Anthropic Privacy Policy</a>). '
+        "Do not submit highly sensitive personal information."
+    )
+    BANNER_FEAT_3 = (
+        f"It creates a separate calendar '{DEFAULT_CALENDAR}' (or 'Events to Decide' for general events), leaving "
+        "your main Calendar untouched. The app can read the <em>names</em> of your calendars to find its own. "
+        "You can even use a different Google account if you want."
+    )
 else:
     APP_NAME = "EventSnap"
     APP_ICON = "📅"
     DEFAULT_CALENDAR = "Events to Decide"
     TEXT_PLACEHOLDER = "e.g. Photography workshop in Zurich on June 15, 6-9pm\nOR\nhttps://eventbrite.com/..."
     SUBTITLE = f"Capture interesting events directly to your calendar. · v{APP_VERSION}"
-    
+
     BANNER_LEAD = "Think of it as a Pocket where you throw in infos. about interesting events in a separate Google Calendar."
     BANNER_EG = "e.g. an email with 5 events at your club or uni, a URL from meetup.com, or a photo/screenshot of a flyer or poster? Just paste or upload it."
-    BANNER_FEAT_2 = "The event URLs, text, or uploaded pictures will be sent to Anthropic's API for processing. Anthropic retains API data for up to 30 days for safety monitoring, and does not use commercial API data to train models. Do not submit highly sensitive personal information."
-    BANNER_FEAT_3 = f"It will create a new calendar '{DEFAULT_CALENDAR}' and add events, not touching your main Calendar. You can even use a different Google account if you want."
+    BANNER_FEAT_2 = (
+        "Event URLs (fetched by our server), text, and uploaded images are processed by a third-party AI service "
+        "(Anthropic API). Anthropic retains API data for up to 30 days for safety monitoring and does not use "
+        'commercial API data to train models (<a href="https://www.anthropic.com/legal/privacy" target="_blank" '
+        'rel="noopener noreferrer" style="color: #4285F4;">Anthropic Privacy Policy</a>). '
+        "Do not submit highly sensitive personal information."
+    )
+    BANNER_FEAT_3 = (
+        f"It creates a separate calendar '{DEFAULT_CALENDAR}' (and may also create an 'Apartment Visits' calendar "
+        "for apartment viewings), leaving your main Calendar untouched. The app can read the <em>names</em> of your "
+        "calendars to find its own. You can even use a different Google account if you want."
+    )
 
 # --- Page Config & Mobile Styling ---
 st.set_page_config(page_title=APP_NAME, page_icon=APP_ICON, layout="centered")
 
 # --- Base URL Resolution & Privacy Policy Routing ---
 try:
-    base_url = get_google_oauth_config()["redirect_uri"]
-    if "?" in base_url:
-        base_url = base_url.split("?")[0]
-    if base_url.endswith("/"):
-        base_url = base_url[:-1]
+    candidate_base = get_google_oauth_config()["redirect_uri"]
+    if "?" in candidate_base:
+        candidate_base = candidate_base.split("?")[0]
+    if candidate_base.endswith("/"):
+        candidate_base = candidate_base[:-1]
+    parsed_base = urlparse(candidate_base)
+    if parsed_base.scheme in ("http", "https") and parsed_base.netloc:
+        base_url = candidate_base
+    else:
+        base_url = "http://localhost:8501"
 except Exception:
     base_url = "http://localhost:8501"
 
@@ -65,47 +109,71 @@ tos_url = f"{base_url}/?page=tos&mode={app_mode}"
 
 if st.query_params.get("page") == "privacy":
     st.title(f"Privacy Policy for {APP_NAME}")
-    st.write(f"This application is designed with privacy and security in mind. Please review how your data is handled below:")
-    
-    st.subheader("No Data Storage")
-    if app_mode == "apartment":
-        st.write(f"The App does not store any data. The apartment viewings are stored directly in YOUR Google calendar. Login is handled securely by Google Login (OAuth).")
-    else:
-        st.write(f"The App does not store any data. The events are stored directly in YOUR Google calendar. Login is handled securely by Google Login (OAuth).")
-    
-    st.subheader("Public LLM Processing")
-    if app_mode == "apartment":
-        st.write(f"The listing URLs or description text you submit will be interpreted by a public LLM, in this case Anthropic (Claude). Do not submit highly sensitive personal text.")
-    else:
-        st.write(f"The event URLs or Text you submit will be interpreted by a public LLM, in this case Anthropic (Claude). Do not submit highly sensitive personal text.")
-    
-    st.subheader("Dedicated Calendar")
-    st.write(f"A new calendar named **'{DEFAULT_CALENDAR}'** will be created and used to add items. Your main Calendar remains completely untouched. You can even use a different Google account if you want.")
-    
+    st.write("This application is designed with privacy and security in mind. Please review how your data is handled below:")
+
+    st.subheader("Data Storage & Browser Cookies")
+    st.write(
+        "The app has no database and keeps no copy of your events. Your events are written directly to YOUR Google "
+        "Calendar. Login is handled by Google OAuth, and your encrypted Google sign-in token is kept in a browser "
+        "cookie for up to 8 hours. Clicking **Log Out** removes the cookie and revokes access with Google."
+    )
+
+    st.subheader("Third-Party AI Processing")
+    st.markdown(
+        "The URLs, text, and **uploaded images** you submit are processed by a third-party AI service "
+        "(**Anthropic API**). Anthropic retains commercial API data for up to 30 days for safety monitoring and does "
+        "not use commercial API data to train models. See "
+        "[Anthropic's Privacy Policy](https://www.anthropic.com/legal/privacy) for full details. "
+        "Do not submit highly sensitive personal information."
+    )
+
+    st.subheader("Server-Side URL Fetching")
+    st.write(
+        "URLs you paste are fetched by our server so that event or apartment listing details can be read and extracted."
+    )
+
+    st.subheader("Dedicated Calendar & Permissions")
+    st.write(
+        f"A new calendar named **'{DEFAULT_CALENDAR}'** will be created and used to add items. Your main Calendar "
+        "remains completely untouched. The app can read the *names* of your calendars to find its own, and may also "
+        "create an **'Apartment Visits'** calendar for apartment viewings (or **'Events to Decide'** for general "
+        "events). You can even use a different Google account if you want."
+    )
+
+    st.subheader("Hosting & Technical Logs")
+    st.write(
+        "The app is hosted on Streamlit Community Cloud (which sets its own analytics cookies and keeps technical "
+        "logs) or Google Cloud Run (which keeps standard HTTP technical logs). The app itself logs only error "
+        "messages, and uses a keyed hash of your primary calendar ID in memory solely for per-account rate limiting."
+    )
+
     st.subheader("Full Control")
-    st.write(f"You can revoke the permissions from your Google account anytime for {APP_NAME} via your Google Account settings.")
-    
+    st.write(
+        f"You can click **Log Out** at any time or revoke permissions for {APP_NAME} via your Google Account settings."
+    )
+
     st.write("---")
     st.info("You can close this tab to return to the app.")
     st.stop()
 
 if st.query_params.get("page") == "tos":
     st.title(f"Terms of Service for {APP_NAME}")
-    st.write(f"By using this application, you agree to the following terms and usage constraints:")
-    
+    st.write("By using this application, you agree to the following terms and usage constraints:")
+
     st.subheader("1. Fair Use & API Abuse Prevention")
-    st.write("To ensure availability and manage API costs, the following constraints are enforced per user:")
+    st.write("To ensure availability and manage API costs, the following constraints are enforced per Google account (per running server instance):")
     st.markdown("- **Input Length Limit:** Text submissions are capped at a maximum of **5,000 characters**.")
+    st.markdown("- **Image Upload Limit:** Uploaded images are capped at **10 MB** and **65 megapixels**.")
     st.markdown("- **Scraping Limits:** A maximum of **3 listing/event URLs** will be processed per capture submission.")
-    st.markdown("- **Rate Limiting:** A minimum cooldown period of **5 seconds** is enforced between consecutive capture submissions.")
-    st.markdown("- **Session Limit:** Users are limited to **30 capture requests per session**. Reaching this limit requires refreshing the page to start a new session.")
-    
+    st.markdown(f"- **Rate Limiting:** A minimum cooldown period of **{RATE_LIMIT_COOLDOWN_SECONDS} seconds** is enforced between consecutive capture submissions.")
+    st.markdown(f"- **Daily Account Limit:** Accounts are limited to **{RATE_LIMIT_DAILY_MAX} capture requests per day** (UTC, tracked in-memory per server instance).")
+
     st.subheader("2. No Automated Requests")
     st.write("Automated scripts, bots, or scrape attempts designed to query the application's extraction endpoints directly are strictly prohibited.")
 
     st.subheader("3. Disclaimer of Liability")
     st.write("This tool is provided 'as is' without warranties of any kind. You are responsible for the content you submit and the permissions granted to access your Google Calendar account.")
-    
+
     st.write("---")
     st.info("You can close this tab to return to the app.")
     st.stop()
@@ -167,8 +235,8 @@ st.markdown("""
         justify-content: center !important;
     }
     div.st-key-img_picker_wrap [data-testid="stFileUploaderDropzoneInstructions"],
-    div.st-key-img_picker_wrap [data-testid="stFileUploaderFile"],
-    div.st-key-img_picker_wrap ul,
+    div.st-key-img_picker_wrap [data-testid="stFileUploaderFile"]:not(:has([data-testid="stFileUploaderFileErrorMessage"])),
+    div.st-key-img_picker_wrap ul:not(:has([data-testid="stFileUploaderFileErrorMessage"])),
     div.st-key-img_picker_wrap small {
         display: none !important;
     }
@@ -220,13 +288,75 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
+
+# --- Process-Wide Per-Account Rate Limit Store ---
+@st.cache_resource
+def _get_rate_limit_store():
+    return {"lock": threading.Lock(), "usage": {}}
+
+
+def _resolve_user_rate_key(credentials) -> str:
+    """Return a keyed hash of the user's primary calendar ID (email) for per-account rate limiting."""
+    cached = st.session_state.get("user_id_hash")
+    if cached:
+        return cached
+    try:
+        service = get_calendar_service(credentials)
+        primary_id = get_primary_calendar_id(service)
+        if primary_id:
+            hashed = hash_user_identifier(primary_id)
+            st.session_state["user_id_hash"] = hashed
+            return hashed
+    except Exception as e:
+        logger.warning(f"Could not derive per-account rate-limit key: {e}")
+    fallback = f"session:{secrets.token_hex(16)}"
+    st.session_state["user_id_hash"] = fallback
+    return fallback
+
+
+def _check_and_record_rate_limit(user_key: str):
+    """Enforce per-account cooldown and daily capture cap. Returns error message or None."""
+    store = _get_rate_limit_store()
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    now = time.monotonic()
+
+    with store["lock"]:
+        usage = store["usage"]
+        # Prune stale date entries to keep memory bounded
+        stale_keys = [k for k in usage if k[1] != today]
+        for k in stale_keys:
+            del usage[k]
+
+        entry = usage.get((user_key, today))
+        if entry is None:
+            entry = {"count": 0, "last_ts": 0.0}
+            usage[(user_key, today)] = entry
+
+        if entry["last_ts"] and (now - entry["last_ts"]) < RATE_LIMIT_COOLDOWN_SECONDS:
+            return f"🕒 Please wait {RATE_LIMIT_COOLDOWN_SECONDS} seconds before capturing another event."
+
+        if entry["count"] >= RATE_LIMIT_DAILY_MAX:
+            return f"🚫 Daily account limit reached (maximum {RATE_LIMIT_DAILY_MAX} captures per day). Please try again tomorrow."
+
+        # Record usage BEFORE calling the external API so failed/abusive requests still count
+        entry["count"] += 1
+        entry["last_ts"] = now
+        return None
+
+
 # --- Authentication & Auto-Login from Cookie ---
 if "credentials" not in st.session_state:
     st.session_state["credentials"] = None
 
-# Attempt automatic login from cookie if no active session credentials
 cookies = getattr(st, "context", None) and getattr(st.context, "cookies", None)
-if not st.session_state["credentials"] and cookies and "google_tokens" in cookies:
+
+# Attempt automatic login from cookie if no active session credentials and user didn't just log out
+if (
+    not st.session_state["credentials"]
+    and not st.session_state.get("logged_out")
+    and cookies
+    and "google_tokens" in cookies
+):
     try:
         encrypted_cookie = cookies["google_tokens"]
         if encrypted_cookie:
@@ -234,14 +364,14 @@ if not st.session_state["credentials"] and cookies and "google_tokens" in cookie
 
             tokens = get_tokens_from_cookie(encrypted_cookie)
             if not tokens:
-                raise ValueError("Corrupted or undecryptable token cookie")
+                raise ValueError("Corrupted, expired, or undecryptable token cookie")
 
             # Check and refresh access token if it's close to expiry
             tokens, was_refreshed = check_and_refresh_tokens(tokens)
             if was_refreshed:
                 set_tokens_cookie(tokens)
                 st.session_state["google_tokens"] = tokens
-                st.session_state["auth_cookie_log"] = "🍪 Auth cookie refreshed and re-saved."
+                st.session_state["auth_cookie_log"] = "🍪 Auth session refreshed."
 
             from auth_helper import SCOPES, TOKEN_URL
             oauth_cfg = get_google_oauth_config()
@@ -256,37 +386,39 @@ if not st.session_state["credentials"] and cookies and "google_tokens" in cookie
             st.session_state["credentials"] = creds
             st.session_state["google_tokens"] = tokens
             if "auth_cookie_log" not in st.session_state:
-                st.session_state["auth_cookie_log"] = "🍪 Found existing auth cookie ('google_tokens'). Auto-logged in successfully!"
+                st.session_state["auth_cookie_log"] = "🍪 Signed in automatically from saved session."
     except Exception as e:
         logger.warning(f"Automatic cookie login failed: {e}")
-        st.session_state["auth_cookie_log"] = f"⚠️ Cookie auto-login failed: {e}"
+        st.session_state["auth_cookie_log"] = "⚠️ Saved login session expired or was invalid. Please log in again."
         delete_tokens_cookie()
 
-# Check query params for auth code
+# Check query params for OAuth callback code
 query_params = st.query_params
 if "code" in query_params and not st.session_state["credentials"]:
     try:
-        # If code is a list (Streamlit older behavior), get the first item
         code_val = query_params["code"][0] if isinstance(query_params["code"], list) else query_params["code"]
         state_val = query_params["state"][0] if isinstance(query_params["state"], list) else query_params.get("state")
-        creds = exchange_code(code_val, state_val)
+        pkce_cookie = cookies.get("oauth_pkce") if cookies else None
+
+        creds, redirect_mode = exchange_code(code_val, state_val, pkce_cookie=pkce_cookie)
         st.session_state["credentials"] = creds
+        st.session_state.pop("logged_out", None)
 
         tokens = st.session_state.get("google_tokens")
 
-        # Clean the ?code=&state= from the address bar
-        redirect_mode = "apartment" if (state_val and "__mode_apartment" in state_val) else "event"
+        # Clean ?code=&state= from the address bar
         st.query_params.clear()
         if redirect_mode == "apartment":
             st.query_params["mode"] = "apartment"
 
+        # Delete single-use PKCE cookie and store encrypted session cookie without forcing rerun
+        delete_pkce_cookie()
         if tokens:
             set_tokens_cookie(tokens)
-            st.session_state["auth_cookie_log"] = "✅ OAuth exchange complete. Encrypted auth cookie ('google_tokens') placed in browser."
-        else:
-            st.rerun()
-    except Exception as e:
+            st.session_state["auth_cookie_log"] = "✅ Signed in with Google."
+    except Exception:
         logger.exception("Authentication failed during code exchange.")
+        delete_pkce_cookie()
         st.error("Authentication failed. Please try logging in again.")
 
 is_logged_in = st.session_state["credentials"] is not None
@@ -339,11 +471,16 @@ if is_logged_in:
 if "auth_cookie_log" in st.session_state:
     st.toast(st.session_state.pop("auth_cookie_log"))
 
+
 def render_title():
-    st.markdown(f"<h1 class='title'>{icon_html}{APP_NAME} {APP_ICON}</h1>", unsafe_allow_html=True)
-    st.markdown(f"<p class='subtitle'>{SUBTITLE}</p>", unsafe_allow_html=True)
+    st.markdown(f"<h1 class='title'>{icon_html}{html.escape(APP_NAME)} {APP_ICON}</h1>", unsafe_allow_html=True)
+    st.markdown(f"<p class='subtitle'>{html.escape(SUBTITLE)}</p>", unsafe_allow_html=True)
+
 
 def render_info_banner():
+    safe_privacy_url = html.escape(privacy_url, quote=True)
+    safe_tos_url = html.escape(tos_url, quote=True)
+    safe_app_name = html.escape(APP_NAME)
     st.markdown(f"""
     <div style="
         background: linear-gradient(135deg, #e8f4fd 0%, #f0e6ff 100%);
@@ -364,19 +501,20 @@ def render_info_banner():
         </p>
         <p style="margin: 0 0 0.4rem 0; font-weight: 600;">Key Features:</p>
         <ol style="margin: 0; padding-left: 1.4rem;">
-            <li>The App does not store any data. The entries are stored in YOUR Google calendar. Login is handled by Google OAuth.</li>
+            <li>The app has no database and keeps no copy of your events. Your encrypted Google sign-in is kept in a browser cookie for up to 8 hours. Log Out removes it and revokes access.</li>
             <li>{BANNER_FEAT_2}</li>
             <li>{BANNER_FEAT_3}</li>
             <li>View and manage the added appointments using Google Calendar App on mobile or desktop.</li>
-            <li>You can revoke the permissions from your Google account anytime for {APP_NAME}.</li>
+            <li>You can log out anytime or revoke permissions from your Google account settings for {safe_app_name}.</li>
         </ol>
         <p style="margin-top: 1rem; text-align: center;">
-            <a href="{privacy_url}" target="_blank" style="color: #4285F4; text-decoration: none; font-weight: 600;">🔒 View Privacy Policy</a>
+            <a href="{safe_privacy_url}" target="_blank" rel="noopener noreferrer" style="color: #4285F4; text-decoration: none; font-weight: 600;">🔒 View Privacy Policy</a>
             <span style="color: #ccc; margin: 0 10px;">|</span>
-            <a href="{tos_url}" target="_blank" style="color: #4285F4; text-decoration: none; font-weight: 600;">📄 Terms of Service</a>
+            <a href="{safe_tos_url}" target="_blank" rel="noopener noreferrer" style="color: #4285F4; text-decoration: none; font-weight: 600;">📄 Terms of Service</a>
         </p>
     </div>
     """, unsafe_allow_html=True)
+
 
 if not is_logged_in:
     render_title()
@@ -389,39 +527,50 @@ if not is_logged_in:
     try:
         login_url = get_login_url(app_mode)
         st.markdown(f"### [🔗 Log In with Google]({login_url})")
-    except Exception as e:
+    except Exception:
         logger.exception("Could not generate login URL.")
         st.error("Could not generate login URL. Please try again later.")
-
-    with st.expander("🔍 Cookie & Authentication Status", expanded=False):
-        cookies = getattr(st, "context", None) and getattr(st.context, "cookies", None)
-        raw_cookie = cookies.get("google_tokens") if cookies else None
-        if raw_cookie:
-            st.success(f"🍪 `google_tokens` cookie detected in browser! (Length: {len(str(raw_cookie))} chars)")
-        else:
-            st.info("ℹ️ No `google_tokens` cookie found in current browser request.")
 
     st.stop()
 
 # --- Top Right Header (Logout Only) ---
 col_space, col_logout = st.columns([9, 2])
 with col_logout:
-    if st.button("Log Out", key="logoutbtn"):
-        # Attempt to revoke the Google OAuth token before clearing session
-        tokens = st.session_state.get("google_tokens")
-        if tokens:
-            # Prefer revoking the refresh token (revokes both); fall back to access token
-            token_to_revoke = tokens.get("refresh_token") or tokens.get("access_token")
-            if token_to_revoke:
-                revoked = revoke_token(token_to_revoke)
-                if revoked:
-                    st.toast("Google access has been revoked.")
-                else:
-                    st.toast("Could not revoke Google access. You can revoke it manually in your Google Account security settings.")
-        st.session_state["credentials"] = None
-        st.session_state.pop("google_tokens", None)
-        delete_tokens_cookie()
-        st.rerun()
+    logout_clicked = st.button("Log Out", key="logoutbtn")
+
+if logout_clicked:
+    # Attempt to revoke the Google OAuth token before clearing session
+    tokens = st.session_state.get("google_tokens")
+    revoked_msg = None
+    if tokens:
+        token_to_revoke = tokens.get("refresh_token") or tokens.get("access_token")
+        if token_to_revoke:
+            revoked = revoke_token(token_to_revoke)
+            if revoked:
+                revoked_msg = "Google access has been revoked."
+            else:
+                revoked_msg = "Could not revoke Google access automatically. You can revoke it manually in your Google Account security settings."
+
+    st.session_state["credentials"] = None
+    st.session_state["logged_out"] = True
+    st.session_state.pop("google_tokens", None)
+    st.session_state.pop("user_id_hash", None)
+    st.session_state.pop("oauth_pkce_verifier", None)
+
+    # Render cookie-deletion script WITHOUT calling st.rerun() so the browser executes it
+    clear_all_auth_cookies()
+
+    render_title()
+    st.success("You have been logged out and your browser sign-in cookie has been removed.")
+    if revoked_msg:
+        st.info(revoked_msg)
+    try:
+        login_url = get_login_url(app_mode)
+        st.markdown(f"### [🔗 Log In Again with Google]({login_url})")
+    except Exception:
+        logger.exception("Could not generate login URL after logout.")
+    render_info_banner()
+    st.stop()
 
 # --- Main App Title ---
 render_title()
@@ -434,9 +583,11 @@ if "event_text" not in st.session_state:
 if "uploader_key" not in st.session_state:
     st.session_state["uploader_key"] = 0
 
+
 def clear_event_text():
     st.session_state["event_text"] = ""
     st.session_state["uploader_key"] = st.session_state.get("uploader_key", 0) + 1
+
 
 # Calculate dynamic height based on lines
 current_text = st.session_state.get("event_text", "")
@@ -456,7 +607,7 @@ event_input = st.text_area(
     key="event_text",
     height=dynamic_height,
     placeholder=TEXT_PLACEHOLDER,
-    max_chars=5000
+    max_chars=5000,
 )
 
 # Align Clear + Image Picker on the left, Capture on the right
@@ -474,81 +625,135 @@ with col_img:
 with col_btn2:
     submitted = st.button(button_label, use_container_width=True)
 
+image_error = None
+image_meta = None
 if uploaded_image is not None:
-    st.image(uploaded_image, caption=f"Selected picture: {uploaded_image.name}", width=280)
-        
-if submitted:
-    import time
-    
-    # 1. Cooldown Rate-Limiter (5 seconds)
-    if "last_capture_time" in st.session_state:
-        elapsed = time.time() - st.session_state["last_capture_time"]
-        if elapsed < 5:
-            st.error("🕒 Please wait 5 seconds before capturing another event.")
-            st.stop()
-            
-    # 2. Session API Call Cap (30 calls per session)
-    if "api_calls_count" not in st.session_state:
-        st.session_state["api_calls_count"] = 0
-    if st.session_state["api_calls_count"] >= 30:
-        st.error("🚫 Session limit reached (maximum 30 captures per session). Please refresh the page to reset.")
-        st.stop()
+    if uploaded_image.size > MAX_IMAGE_BYTES:
+        image_error = "Image is too large (maximum 10 MB). Please select a smaller picture."
+    else:
+        try:
+            img_w, img_h, img_fmt = inspect_image(uploaded_image.getvalue())
+            image_meta = (img_w, img_h, img_fmt)
+        except ImageValidationError as exc:
+            image_error = str(exc)
 
+    if image_error:
+        st.error(f"❌ Picture upload failed: {image_error}")
+    else:
+        size_kb = uploaded_image.size / 1024
+        size_str = f"{size_kb / 1024:.1f} MB" if size_kb >= 1024 else f"{size_kb:.0f} KB"
+        safe_filename = uploaded_image.name.replace("`", "")
+        st.success(
+            f"📷 Picture uploaded and ready for extraction: `{safe_filename}` "
+            f"({size_str} · {image_meta[0]}×{image_meta[1]} px)"
+        )
+        st.image(uploaded_image, width=280)
+        if not event_input.strip():
+            st.caption("Tip: You can leave the text box empty and tap Capture directly.")
+
+if submitted:
     input_error = (
         "Please enter a URL, viewing details, or select a picture."
         if app_mode == "apartment"
         else "Please enter a URL, event description, or select a picture."
     )
     spinner_msg = "Extracting viewing details..." if app_mode == "apartment" else "Extracting event details..."
-    
+
     if not event_input.strip() and uploaded_image is None:
         st.error(input_error)
-    elif uploaded_image is not None and uploaded_image.size > 10 * 1024 * 1024:
-        st.error("⚠️ Image is too large (maximum 10 MB). Please select a smaller picture.")
+    elif image_error:
+        st.error(f"❌ Cannot extract: {image_error}")
     else:
+        # Per-account cooldown + daily capture limit (checked and recorded before calling Anthropic)
+        user_rate_key = _resolve_user_rate_key(st.session_state["credentials"])
+        rate_limit_error = _check_and_record_rate_limit(user_rate_key)
+        if rate_limit_error:
+            st.error(rate_limit_error)
+            st.stop()
+
         images_payload = (
             [(uploaded_image.getvalue(), uploaded_image.type)]
             if uploaded_image is not None
             else None
         )
-        with st.spinner(spinner_msg):
+        with st.status(spinner_msg, expanded=True) as status:
             try:
-                # 1. Extract Info
-                details_list = extract_event_info(
+                if uploaded_image is not None:
+                    safe_filename = uploaded_image.name.replace("`", "")
+                    st.write(f"📷 Picture `{safe_filename}` validated and attached for AI extraction.")
+                if event_input.strip():
+                    st.write("📝 Including text / URL details in extraction request.")
+                st.write("🤖 Sending input and event attributes schema to AI...")
+
+                # 1. Extract & validate event info
+                extraction = extract_event_result(
                     event_input,
                     model="claude-haiku-5-5",
                     images=images_payload,
                 )
-                
-                # Process each extracted event with smart calendar routing
-                service = get_calendar_service(st.session_state["credentials"])
-                calendar_id_cache = {}
 
-                for idx, details in enumerate(details_list, start=1):
-                    is_apartment_entry = (app_mode == "apartment") or (details.category == "Apartment Viewing")
-                    target_calendar = "Apartment Visits" if is_apartment_entry else "Events to Decide"
-                    entry_type = "Viewing" if is_apartment_entry else "Event"
+                if not extraction.is_valid_event or not extraction.events:
+                    summary = (
+                        extraction.rejection_reason
+                        or "The submitted content does not represent a valid calendar event and was ignored."
+                    )
+                    st.warning(f"**Ignored — no calendar entry created:** {summary}")
+                    status.update(
+                        label="⚠️ No valid calendar event found — input ignored",
+                        state="error",
+                        expanded=True,
+                    )
+                else:
+                    details_list = extraction.events
+                    st.write(f"✅ Validated {len(details_list)} calendar entry(s). Saving to Google Calendar...")
 
-                    st.subheader(f"{entry_type} #{idx}")
-                    # 3. Save to Calendar for each event
-                    try:
-                        if target_calendar not in calendar_id_cache:
-                            calendar_id_cache[target_calendar] = get_or_create_calendar(service, target_calendar)
-                        calendar_id = calendar_id_cache[target_calendar]
-                        event_link = add_event_to_calendar(service, calendar_id, details)
-                        st.success(f"🎉 {entry_type} #{idx} added to '{target_calendar}' calendar! [View in Google Calendar]({event_link})")
-                    except Exception as e:
-                        logger.exception(f"Failed to add event #{idx} to calendar.")
-                        st.error(f"Failed to add {entry_type} #{idx} to calendar. Please check your Google connection and try again.")
-                    # Show extracted preview (optional, for UX)
-                    with st.expander("Extracted Details", expanded=False):
-                        st.json(details.model_dump())
-                        
-                st.session_state["api_calls_count"] = st.session_state.get("api_calls_count", 0) + 1
-                st.session_state["last_capture_time"] = time.time()
-            except Exception as e:
+                    # 2. Save each extracted event with smart calendar routing
+                    service = get_calendar_service(st.session_state["credentials"])
+                    calendar_id_cache = {}
+                    added_count = 0
+                    failed_count = 0
+
+                    for idx, details in enumerate(details_list, start=1):
+                        is_apartment_entry = (app_mode == "apartment") or (details.category == "Apartment Viewing")
+                        target_calendar = "Apartment Visits" if is_apartment_entry else "Events to Decide"
+                        entry_type = "Viewing" if is_apartment_entry else "Event"
+
+                        st.subheader(f"{entry_type} #{idx}")
+                        try:
+                            if target_calendar not in calendar_id_cache:
+                                calendar_id_cache[target_calendar] = get_or_create_calendar(service, target_calendar)
+                            calendar_id = calendar_id_cache[target_calendar]
+                            event_link = add_event_to_calendar(service, calendar_id, details)
+                            added_count += 1
+                            st.success(f"🎉 {entry_type} #{idx} added to '{target_calendar}' calendar! [View in Google Calendar]({event_link})")
+                        except Exception:
+                            failed_count += 1
+                            logger.exception(f"Failed to add event #{idx} to calendar.")
+                            st.error(f"Failed to add {entry_type} #{idx} to calendar. Please check your Google connection and try again.")
+                        with st.expander("Extracted Details", expanded=False):
+                            st.json(details.model_dump())
+
+                    if failed_count == 0:
+                        status.update(
+                            label=f"✅ Successfully added {added_count} calendar entry(s)!",
+                            state="complete",
+                            expanded=True,
+                        )
+                    else:
+                        status.update(
+                            label=f"⚠️ Added {added_count} entry(s), {failed_count} failed",
+                            state="error",
+                            expanded=True,
+                        )
+
+            except ImageValidationError as exc:
+                logger.warning(f"Image validation error during event extraction: {exc}")
+                st.error(str(exc))
+                status.update(label="❌ Picture could not be processed", state="error", expanded=True)
+            except Exception:
                 logger.exception("Error during event extraction.")
-                st.error(f"An unexpected error occurred: {e}. Please try again.")
+                st.error("Something went wrong while processing your input. Please try again.")
+                status.update(label="❌ Extraction failed", state="error", expanded=True)
 
 # --- Information Banner at the Bottom ---
 render_info_banner()

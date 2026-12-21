@@ -1,6 +1,10 @@
 from googleapiclient.discovery import build
 import json
+import logging
 from datetime import datetime
+from typing import Optional
+
+logger = logging.getLogger(__name__)
 
 CALENDAR_SUMMARY = "Events to Decide"
 
@@ -8,12 +12,22 @@ def get_calendar_service(credentials):
     """Builds and returns the Google Calendar API service."""
     return build('calendar', 'v3', credentials=credentials)
 
+def get_primary_calendar_id(service) -> Optional[str]:
+    """Return the user's primary calendar ID (account email) using calendarlist.readonly."""
+    try:
+        entry = service.calendarList().get(calendarId='primary').execute()
+        cal_id = entry.get('id')
+        return str(cal_id).strip() if cal_id else None
+    except Exception as e:
+        logger.warning(f"Could not resolve primary calendar ID: {e}")
+        return None
+
 def get_or_create_calendar(service, calendar_summary=CALENDAR_SUMMARY):
     """Finds the calendar by summary, creates it if not found, and returns its ID."""
     page_token = None
     while True:
         calendar_list = service.calendarList().list(pageToken=page_token).execute()
-        for calendar_list_entry in calendar_list['items']:
+        for calendar_list_entry in calendar_list.get('items', []):
             if calendar_list_entry['summary'] == calendar_summary:
                 return calendar_list_entry['id']
         page_token = calendar_list.get('nextPageToken')

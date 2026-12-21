@@ -2,6 +2,9 @@ import secrets
 import base64
 import hashlib
 import logging
+import json
+import re
+from typing import Optional
 import urllib.parse
 import requests
 import streamlit as st
@@ -9,8 +12,10 @@ import streamlit.components.v1 as components
 import hmac
 import time
 from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from google.oauth2.credentials import Credentials
-from config_secrets import get_google_oauth_config
+from config_secrets import get_google_oauth_config, get_app_secret_key
 
 logger = logging.getLogger(__name__)
 
@@ -24,16 +29,124 @@ SCOPES = [
 AUTH_BASE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 
+# HKDF domain-separation labels so every cryptographic context uses an isolated key
+PURPOSE_OAUTH_STATE = b"eventsnap:oauth-state"
+PURPOSE_TOKENS_COOKIE = b"eventsnap:cookie:google_tokens"
+PURPOSE_PKCE_COOKIE = b"eventsnap:cookie:oauth_pkce"
+PURPOSE_PENDING_SHARE = b"eventsnap:cookie:pending_share"
+PURPOSE_RATE_LIMIT = b"eventsnap:rate-limit"
+
+# Cookie lifetimes (enforced both via browser max-age and server-side Fernet TTL)
+TOKENS_COOKIE_MAX_AGE = 8 * 3600   # 8 hours
+PKCE_COOKIE_MAX_AGE = 900          # 15 minutes
+PENDING_SHARE_COOKIE_MAX_AGE = 600 # 10 minutes
+STATE_MAX_AGE = 900                # 15 minutes
+STATE_MAX_FUTURE_SKEW = 60         # 1 minute clock-skew tolerance
+
+_VALID_COOKIE_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
+
+
+def _normalize_mode(mode: str) -> str:
+    return "apartment" if mode == "apartment" else "event"
+
+
+def _derive_key(purpose: bytes) -> bytes:
+    """Derive a 32-byte domain-separated key from APP_SECRET_KEY via HKDF-SHA256."""
+    return HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=None,
+        info=purpose,
+    ).derive(get_app_secret_key().encode("utf-8"))
+
+
+def _get_fernet(purpose: bytes) -> Fernet:
+    """Return a Fernet instance keyed uniquely for the given purpose."""
+    key = base64.urlsafe_b64encode(_derive_key(purpose))
+    return Fernet(key)
+
+
+def _encrypt(data: str, purpose: bytes) -> str:
+    """Encrypt a string with a purpose-specific Fernet key (AES-128-CBC + HMAC-SHA256)."""
+    return _get_fernet(purpose).encrypt(data.encode("utf-8")).decode("ascii")
+
+
+def _decrypt(data: str, purpose: bytes, ttl: Optional[int] = None) -> str:
+    """Decrypt a Fernet-encrypted string with optional server-side TTL enforcement."""
+    return _get_fernet(purpose).decrypt(data.encode("utf-8"), ttl=ttl).decode("utf-8")
+
+
+def hash_user_identifier(raw_id: str) -> str:
+    """Return a keyed SHA-256 hex digest for in-memory per-account rate limiting."""
+    return hmac.new(
+        _derive_key(PURPOSE_RATE_LIMIT),
+        raw_id.strip().lower().encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _pkce_pair() -> tuple[str, str]:
+    """Generate a PKCE S256 (verifier, challenge) pair."""
+    verifier = secrets.token_urlsafe(64)
+    challenge = (
+        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest())
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    return verifier, challenge
+
+
+def _pkce_challenge(verifier: str) -> str:
+    return (
+        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest())
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+
+
+def _set_cookie(name: str, value: str, max_age: int) -> None:
+    """Write a cookie to the browser via JavaScript (SameSite=Lax; Secure)."""
+    if not _VALID_COOKIE_NAME_RE.match(name):
+        raise ValueError("Invalid cookie name")
+    js_name = json.dumps(name)
+    js_val = json.dumps(value)
+    components.html(
+        f"""
+        <script>
+        const cookieStr = {js_name} + "=" + encodeURIComponent({js_val}) + "; path=/; max-age={int(max_age)}; SameSite=Lax; Secure";
+        try {{ window.parent.document.cookie = cookieStr; }} catch(e) {{}}
+        try {{ document.cookie = cookieStr; }} catch(e) {{}}
+        </script>
+        """,
+        height=1,
+    )
+
+
+def _delete_cookies(names: list[str]) -> None:
+    """Delete one or more browser cookies in a single JS execution."""
+    lines = []
+    for name in names:
+        if not _VALID_COOKIE_NAME_RE.match(name):
+            raise ValueError("Invalid cookie name")
+        js_name = json.dumps(name)
+        lines.append(
+            f'{{ const c = {js_name} + "=; path=/; max-age=0; SameSite=Lax; Secure"; '
+            f'try {{ window.parent.document.cookie = c; }} catch(e) {{}} '
+            f'try {{ document.cookie = c; }} catch(e) {{}} }}'
+        )
+    script_body = "\n".join(lines)
+    components.html(f"<script>\n{script_body}\n</script>", height=1)
+
 
 def generate_secure_state(mode: str) -> str:
-    """Generate a cryptographically signed state parameter to prevent CSRF statelessly."""
-    client_secret = get_google_oauth_config()["client_secret"]
+    """Generate a cryptographically signed state parameter using an HKDF-derived key."""
+    safe_mode = _normalize_mode(mode)
+    state_key = _derive_key(PURPOSE_OAUTH_STATE)
     timestamp = int(time.time())
     random_part = secrets.token_urlsafe(16)
-    payload = f"{random_part}__mode_{mode}__time_{timestamp}"
-    
-    # Compute HMAC-SHA256 signature using the client secret
-    sig = hmac.new(client_secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    payload = f"{random_part}__mode_{safe_mode}__time_{timestamp}"
+
+    sig = hmac.new(state_key, payload.encode("utf-8"), hashlib.sha256).hexdigest()
     return f"{payload}__sig_{sig}"
 
 
@@ -41,51 +154,59 @@ def verify_secure_state(state: str) -> tuple[bool, str]:
     """Verify the signed state parameter and extract the mode.
     Returns (is_valid, mode)."""
     try:
-        if not state:
+        if not state or not isinstance(state, str):
             return False, "event"
-            
-        client_secret = get_google_oauth_config()["client_secret"]
-        
-        # Split payload and signature
+
+        state_key = _derive_key(PURPOSE_OAUTH_STATE)
+
         if "__sig_" not in state:
             return False, "event"
-            
+
         payload, sig = state.split("__sig_", 1)
-        
-        # Recompute signature
-        expected_sig = hmac.new(client_secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
-        
-        # Constant-time comparison to prevent timing attacks
+        expected_sig = hmac.new(state_key, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+
         if not hmac.compare_digest(sig, expected_sig):
             return False, "event"
-            
-        # Parse payload
+
         parts = payload.split("__")
-        mode = "event"
+        mode = None
         timestamp = 0
         for part in parts:
             if part.startswith("mode_"):
                 mode = part.split("_", 1)[1]
             elif part.startswith("time_"):
                 timestamp = int(part.split("_", 1)[1])
-                
-        # Expire after 15 minutes (900 seconds)
-        if time.time() - timestamp > 900:
+
+        if mode not in ("event", "apartment") or timestamp <= 0:
             return False, "event"
-            
+
+        now = time.time()
+        if now - timestamp > STATE_MAX_AGE or timestamp > now + STATE_MAX_FUTURE_SKEW:
+            return False, "event"
+
         return True, mode
     except Exception:
         return False, "event"
 
 
 def get_login_url(mode: str = "event") -> str:
-    """Build the Google OAuth authorization URL."""
+    """Build the Google OAuth authorization URL with PKCE bound to a browser cookie."""
+    safe_mode = _normalize_mode(mode)
     oauth_cfg = get_google_oauth_config()
     client_id = oauth_cfg["client_id"]
     redirect_uri = oauth_cfg["redirect_uri"]
 
-    state = generate_secure_state(mode)
-    st.session_state["oauth_state"] = state
+    state = generate_secure_state(safe_mode)
+
+    # Reuse verifier within the same pre-login session so reruns stay consistent with the cookie
+    verifier = st.session_state.get("oauth_pkce_verifier")
+    if not verifier:
+        verifier, challenge = _pkce_pair()
+        st.session_state["oauth_pkce_verifier"] = verifier
+    else:
+        challenge = _pkce_challenge(verifier)
+
+    set_pkce_cookie(verifier)
 
     params = {
         "client_id": client_id,
@@ -94,18 +215,38 @@ def get_login_url(mode: str = "event") -> str:
         "scope": " ".join(SCOPES),
         "access_type": "offline",
         "state": state,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
     }
 
     return f"{AUTH_BASE_URL}?{urllib.parse.urlencode(params)}"
 
 
-def exchange_code(code: str, returned_state: str = None) -> Credentials:
-    """Exchange authorization code for Google OAuth credentials."""
-    # Verify the returned state cryptographically
+def exchange_code(
+    code: str,
+    returned_state: str = None,
+    pkce_cookie: str = None,
+) -> tuple[Credentials, str]:
+    """Exchange authorization code for Google OAuth credentials with state + PKCE verification.
+    Returns (Credentials, verified_mode)."""
     is_valid, mode = verify_secure_state(returned_state)
     if not is_valid:
         logger.warning("OAuth state verification failed — possible CSRF attempt or expired session.")
-        raise ValueError("Authentication failed: OAuth state mismatch or expired login session. Please try logging in again.")
+        raise ValueError("Authentication failed: invalid or expired login session.")
+
+    if not pkce_cookie:
+        logger.warning("OAuth PKCE cookie missing — possible login CSRF or cookies blocked.")
+        raise ValueError("Login session not found. Please log in again.")
+
+    try:
+        verifier = _decrypt(
+            urllib.parse.unquote(pkce_cookie),
+            purpose=PURPOSE_PKCE_COOKIE,
+            ttl=PKCE_COOKIE_MAX_AGE,
+        )
+    except Exception:
+        logger.warning("OAuth PKCE cookie could not be decrypted or expired.")
+        raise ValueError("Login session expired or invalid. Please log in again.")
 
     oauth_cfg = get_google_oauth_config()
     data = {
@@ -114,12 +255,12 @@ def exchange_code(code: str, returned_state: str = None) -> Credentials:
         "client_secret": oauth_cfg["client_secret"],
         "redirect_uri": oauth_cfg["redirect_uri"],
         "grant_type": "authorization_code",
+        "code_verifier": verifier,
     }
 
     response = requests.post(TOKEN_URL, data=data, timeout=30)
     response.raise_for_status()
     tokens = response.json()
-    # Store dynamic expiration timestamp
     tokens["expiry_timestamp"] = time.time() + tokens.get("expires_in", 3600)
 
     granted_scopes = tokens.get("scope", "").split()
@@ -134,7 +275,8 @@ def exchange_code(code: str, returned_state: str = None) -> Credentials:
     )
 
     st.session_state["google_tokens"] = tokens
-    return creds
+    st.session_state.pop("oauth_pkce_verifier", None)
+    return creds, mode
 
 
 def refresh_access_token(refresh_token: str) -> dict:
@@ -153,12 +295,12 @@ def refresh_access_token(refresh_token: str) -> dict:
 
 
 def revoke_token(token: str) -> bool:
-    """Revoke a Google OAuth token (access or refresh) at Google's endpoint.
+    """Revoke a Google OAuth token (access or refresh) at Google's endpoint via POST body.
     Returns True if revocation succeeded, False otherwise."""
     try:
         response = requests.post(
             REVOKE_URL,
-            params={"token": token},
+            data={"token": token},
             headers={"Content-Type": "application/x-www-form-urlencoded"},
             timeout=10,
         )
@@ -173,81 +315,78 @@ def revoke_token(token: str) -> bool:
         return False
 
 
-def _get_fernet() -> Fernet:
-    """Derive a Fernet key from the OAuth client_secret using SHA-256.
-    Fernet provides AES-128-CBC encryption + HMAC-SHA256 authentication.
-    """
-    secret = get_google_oauth_config()["client_secret"].encode()
-    key = base64.urlsafe_b64encode(hashlib.sha256(secret).digest())
-    return Fernet(key)
+def set_pkce_cookie(verifier: str) -> None:
+    """Store the PKCE code_verifier in a short-lived (15 min) encrypted browser cookie."""
+    try:
+        encrypted_val = _encrypt(verifier, purpose=PURPOSE_PKCE_COOKIE)
+        _set_cookie("oauth_pkce", encrypted_val, max_age=PKCE_COOKIE_MAX_AGE)
+    except Exception as e:
+        logger.error(f"Failed to set PKCE cookie: {e}")
 
 
-def _encrypt(data: str) -> str:
-    """Encrypt a string with Fernet (AES-128-CBC + HMAC-SHA256)."""
-    return _get_fernet().encrypt(data.encode()).decode()
+def delete_pkce_cookie() -> None:
+    """Delete the temporary oauth_pkce cookie."""
+    try:
+        _delete_cookies(["oauth_pkce"])
+    except Exception as e:
+        logger.warning(f"Failed to delete PKCE cookie: {e}")
 
 
-def _decrypt(data: str) -> str:
-    """Decrypt a Fernet-encrypted string. Raises InvalidToken on tampering."""
-    return _get_fernet().decrypt(data.encode()).decode()
-
-
-def set_tokens_cookie(tokens: dict):
-    """Write the tokens to a browser cookie using JavaScript (valid for 24 hours, encrypted)."""
-    import json
+def set_tokens_cookie(tokens: dict) -> None:
+    """Write the tokens to a browser cookie using JavaScript (valid for 8 hours, encrypted)."""
     try:
         val_str = json.dumps(tokens)
-        encrypted_val = _encrypt(val_str)
-        components.html(f"""
-        <script>
-        const cookieStr = "google_tokens=" + encodeURIComponent('{encrypted_val}') + "; path=/; max-age=86400; SameSite=Lax; Secure";
-        try {{ window.parent.document.cookie = cookieStr; }} catch(e) {{}}
-        try {{ document.cookie = cookieStr; }} catch(e) {{}}
-        </script>
-        """, height=1)
+        encrypted_val = _encrypt(val_str, purpose=PURPOSE_TOKENS_COOKIE)
+        _set_cookie("google_tokens", encrypted_val, max_age=TOKENS_COOKIE_MAX_AGE)
     except Exception as e:
         logger.error(f"Failed to set tokens cookie: {e}")
 
 
-def get_tokens_from_cookie(cookie_val: str) -> dict:
-    """Decrypt and parse the tokens dictionary from the cookie value."""
-    import json
-    import urllib.parse
+def get_tokens_from_cookie(cookie_val: str) -> Optional[dict]:
+    """Decrypt and parse the tokens dictionary from the cookie value with server-side TTL check."""
     if not cookie_val:
         return None
     try:
         cookie_decoded = urllib.parse.unquote(cookie_val)
-        decrypted_str = _decrypt(cookie_decoded)
-        return json.loads(decrypted_str)
+        decrypted_str = _decrypt(
+            cookie_decoded,
+            purpose=PURPOSE_TOKENS_COOKIE,
+            ttl=TOKENS_COOKIE_MAX_AGE,
+        )
+        parsed = json.loads(decrypted_str)
+        if not isinstance(parsed, dict) or not parsed.get("access_token"):
+            return None
+        return parsed
     except Exception as e:
         logger.warning(f"Failed to decrypt/parse tokens cookie: {e}")
         return None
 
 
-def delete_tokens_cookie():
+def delete_tokens_cookie() -> None:
     """Delete the tokens browser cookie using JavaScript."""
     try:
-        components.html("""
-        <script>
-        const cookieStr = "google_tokens=; path=/; max-age=0; SameSite=Lax; Secure";
-        try { window.parent.document.cookie = cookieStr; } catch(e) {}
-        try { document.cookie = cookieStr; } catch(e) {}
-        </script>
-        """, height=1)
+        _delete_cookies(["google_tokens"])
     except Exception as e:
         logger.error(f"Failed to delete tokens cookie: {e}")
+
+
+def clear_all_auth_cookies() -> None:
+    """Delete session and share cookies in a single browser script (leaves oauth_pkce to be overwritten by login link)."""
+    try:
+        _delete_cookies(["google_tokens", "pending_share"])
+    except Exception as e:
+        logger.error(f"Failed to clear auth cookies: {e}")
 
 
 def check_and_refresh_tokens(tokens: dict) -> tuple[dict, bool]:
     """Check if the access token is close to expiry, and refresh it if needed.
     Returns (updated_tokens, was_refreshed)."""
     expiry = tokens.get("expiry_timestamp", 0)
-    # If expiring in less than 5 minutes, refresh
     if expiry - time.time() < 300:
         refresh_token = tokens.get("refresh_token")
         if not refresh_token:
             raise ValueError("No refresh token available.")
-            
+
         refreshed_data = refresh_access_token(refresh_token)
         tokens["access_token"] = refreshed_data["access_token"]
         tokens["expiry_timestamp"] = time.time() + refreshed_data.get("expires_in", 3600)
@@ -257,47 +396,38 @@ def check_and_refresh_tokens(tokens: dict) -> tuple[dict, bool]:
 
 def encrypt_tokens(tokens: dict) -> str:
     """Encrypt a tokens dict to a URL-safe string for cookie storage."""
-    import json
-    return _encrypt(json.dumps(tokens))
+    return _encrypt(json.dumps(tokens), purpose=PURPOSE_TOKENS_COOKIE)
 
 
-def set_pending_share_cookie(shared_text: str):
+def set_pending_share_cookie(shared_text: str) -> None:
     """Temporarily store shared payload in an encrypted 10-minute cookie across OAuth redirect."""
     if not shared_text:
         return
     try:
-        encrypted_val = _encrypt(shared_text[:4000])
-        components.html(f"""
-        <script>
-        const cookieStr = "pending_share=" + encodeURIComponent('{encrypted_val}') + "; path=/; max-age=600; SameSite=Lax; Secure";
-        try {{ window.parent.document.cookie = cookieStr; }} catch(e) {{}}
-        try {{ document.cookie = cookieStr; }} catch(e) {{}}
-        </script>
-        """, height=1)
+        encrypted_val = _encrypt(shared_text[:4000], purpose=PURPOSE_PENDING_SHARE)
+        _set_cookie("pending_share", encrypted_val, max_age=PENDING_SHARE_COOKIE_MAX_AGE)
     except Exception as e:
         logger.warning(f"Failed to set pending_share cookie: {e}")
 
 
 def get_pending_share_from_cookie(cookie_val: str) -> str:
-    """Decrypt pending shared text from temporary cookie."""
+    """Decrypt pending shared text from temporary cookie with server-side TTL check."""
     if not cookie_val:
         return ""
     try:
         cookie_decoded = urllib.parse.unquote(cookie_val)
-        return _decrypt(cookie_decoded)
+        return _decrypt(
+            cookie_decoded,
+            purpose=PURPOSE_PENDING_SHARE,
+            ttl=PENDING_SHARE_COOKIE_MAX_AGE,
+        )
     except Exception:
         return ""
 
 
-def delete_pending_share_cookie():
+def delete_pending_share_cookie() -> None:
     """Delete the temporary pending_share cookie."""
     try:
-        components.html("""
-        <script>
-        const cookieStr = "pending_share=; path=/; max-age=0; SameSite=Lax; Secure";
-        try { window.parent.document.cookie = cookieStr; } catch(e) {}
-        try { document.cookie = cookieStr; } catch(e) {}
-        </script>
-        """, height=1)
+        _delete_cookies(["pending_share"])
     except Exception:
         pass
