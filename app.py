@@ -39,7 +39,7 @@ from ical_helper import generate_ics, build_ics_filename
 logger = logging.getLogger(__name__)
 
 # --- Configuration ---
-APP_VERSION = "7.9"
+APP_VERSION = "8.1"
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 RATE_LIMIT_COOLDOWN_SECONDS = 5
 RATE_LIMIT_DAILY_MAX = 30
@@ -243,16 +243,19 @@ st.markdown("""
         color: #DBEAFE;
     }
     .action-card-secondary {
-        background: var(--secondary-background-color, #FFFFFF);
-        color: var(--text-color, inherit) !important;
-        border: 1px solid rgba(128, 128, 128, 0.35);
+        background: rgba(128, 128, 128, 0.10);
+        color: inherit !important;
+        border: 1px solid rgba(128, 128, 128, 0.40);
     }
     .action-card-secondary:hover {
+        background: rgba(128, 128, 128, 0.16);
         border-color: #2563EB;
     }
-    .action-card-secondary .card-sub {
-        color: var(--text-color, inherit);
-        opacity: 0.72;
+    .action-card-secondary code {
+        background: rgba(128, 128, 128, 0.2);
+        color: inherit;
+        padding: 0.05rem 0.3rem;
+        border-radius: 4px;
     }
     .card-title {
         font-size: 1.05rem;
@@ -269,8 +272,8 @@ st.markdown("""
         display: inline-block;
         font-size: 0.78rem;
         font-weight: 500;
-        color: var(--text-color, inherit);
-        background: var(--secondary-background-color, #F3F4F6);
+        color: inherit;
+        background: rgba(128, 128, 128, 0.12);
         border: 1px solid rgba(128, 128, 128, 0.28);
         border-radius: 999px;
         padding: 0.25rem 0.7rem;
@@ -301,18 +304,19 @@ st.markdown("""
     }
     /* Subtle outline Clear button */
     div.st-key-clearbtn button {
-        background-color: var(--secondary-background-color, transparent) !important;
-        color: var(--text-color, inherit) !important;
-        border: 1px solid rgba(128, 128, 128, 0.38) !important;
+        background-color: transparent !important;
+        color: inherit !important;
+        border: 1px solid rgba(128, 128, 128, 0.42) !important;
     }
     div.st-key-clearbtn button:hover {
+        background-color: rgba(128, 128, 128, 0.12) !important;
         border-color: rgba(128, 128, 128, 0.7) !important;
     }
     /* Compact Logout pill button */
     div.st-key-logoutbtn button {
-        background-color: var(--secondary-background-color, #F3F4F6) !important;
-        color: var(--text-color, inherit) !important;
-        border: 1px solid rgba(128, 128, 128, 0.32) !important;
+        background-color: rgba(128, 128, 128, 0.14) !important;
+        color: inherit !important;
+        border: 1px solid rgba(128, 128, 128, 0.35) !important;
         height: 32px !important;
         padding: 0 12px !important;
         font-size: 0.8rem !important;
@@ -373,8 +377,8 @@ st.markdown("""
         white-space: nowrap !important;
     }
     [data-testid="stFileUploaderDropzone"] button:hover {
-        border-color: #2563EB !important;
-        color: #60A5FA !important;
+        border-color: #3B82F6 !important;
+        color: #3B82F6 !important;
     }
     /* Minimal footer */
     .app-footer {
@@ -826,7 +830,7 @@ else:
             login_url = get_login_url(app_mode)
             safe_login_url = html.escape(login_url, quote=True)
             st.markdown(
-                f'<div style="text-align: right; margin-top: 0.3rem;"><a href="{safe_login_url}" style="font-size: 0.85rem; font-weight: 600; color: #60A5FA; text-decoration: none;">🔗 Google Login</a></div>',
+                f'<div style="text-align: right; margin-top: 0.3rem;"><a href="{safe_login_url}" style="font-size: 0.85rem; font-weight: 600; color: #3B82F6; text-decoration: none;">🔗 Google Login</a></div>',
                 unsafe_allow_html=True,
             )
         except Exception:
