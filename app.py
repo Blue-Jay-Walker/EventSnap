@@ -39,7 +39,7 @@ from ical_helper import generate_ics, build_ics_filename
 logger = logging.getLogger(__name__)
 
 # --- Mode Resolution & Configuration ---
-APP_VERSION = "7.4"
+APP_VERSION = "7.5"
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 RATE_LIMIT_COOLDOWN_SECONDS = 5
 RATE_LIMIT_DAILY_MAX = 30
@@ -191,70 +191,171 @@ icon_html = ""
 
 st.markdown("""
 <style>
-    /* Mobile-first constraints */
+    /* Clean, compact mobile-first layout */
+    html, body, [class*="css"] {
+        font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    }
     .block-container {
-        max-width: 900px;
-        padding-top: 2rem;
+        max-width: 680px;
+        padding-top: 1.25rem;
         padding-bottom: 2rem;
     }
-    .stButton>button {
-        width: 100%;
-        border-radius: 8px;
-        height: 50px;
+    /* Hide default Streamlit chrome */
+    header, #MainMenu, footer {
+        visibility: hidden;
+        height: 0;
+    }
+    /* Brand header */
+    .app-hero {
+        text-align: center;
+        margin: 0.25rem 0 1.25rem 0;
+    }
+    .app-title {
+        font-size: 1.85rem;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+        color: #111827;
+        margin: 0;
+        line-height: 1.2;
+    }
+    .app-subtitle {
+        font-size: 0.92rem;
+        color: #6B7280;
+        margin: 0.35rem 0 0 0;
+    }
+    /* Landing action cards */
+    .action-card {
+        display: block;
+        text-decoration: none !important;
+        border-radius: 12px;
+        padding: 1rem 1.15rem;
+        transition: transform 0.12s ease, box-shadow 0.12s ease, border-color 0.12s ease;
+        margin-bottom: 0.5rem;
+    }
+    .action-card:hover {
+        transform: translateY(-1px);
+        box-shadow: 0 6px 18px rgba(17, 24, 39, 0.08);
+    }
+    .action-card-primary {
+        background: #1B365D;
+        color: #FFFFFF !important;
+        border: 1px solid #1B365D;
+    }
+    .action-card-primary .card-sub {
+        color: #CBD5E1;
+    }
+    .action-card-secondary {
+        background: #FFFFFF;
+        color: #111827 !important;
+        border: 1px solid #D1D5DB;
+    }
+    .action-card-secondary:hover {
+        border-color: #1B365D;
+    }
+    .action-card-secondary .card-sub {
+        color: #6B7280;
+    }
+    .card-title {
+        font-size: 1.05rem;
         font-weight: 600;
-        background-color: #4CAF50;
-        color: white;
+        margin: 0 0 0.2rem 0;
+    }
+    .card-sub {
+        font-size: 0.82rem;
+        margin: 0;
+        line-height: 1.35;
+    }
+    /* Top status bar */
+    .mode-pill {
+        display: inline-block;
+        font-size: 0.78rem;
+        font-weight: 500;
+        color: #374151;
+        background: #F3F4F6;
+        border: 1px solid #E5E7EB;
+        border-radius: 999px;
+        padding: 0.25rem 0.7rem;
+        margin-top: 0.2rem;
+    }
+    /* Primary action button */
+    .stButton>button, .stDownloadButton>button {
+        width: 100%;
+        border-radius: 10px;
+        height: 46px;
+        font-weight: 600;
+        font-size: 0.95rem;
+        background-color: #16A34A;
+        color: #FFFFFF;
+        border: 1px solid #16A34A;
+        transition: background-color 0.12s ease;
+    }
+    .stButton>button:hover, .stDownloadButton>button:hover {
+        background-color: #15803D;
+        border-color: #15803D;
+        color: #FFFFFF;
     }
     .stButton>button:disabled {
-        background-color: #BDBDBD !important;
-        color: #F5F5F5 !important;
-        border-color: #BDBDBD !important;
+        background-color: #E5E7EB !important;
+        color: #9CA3AF !important;
+        border-color: #E5E7EB !important;
         cursor: not-allowed !important;
-        opacity: 0.8;
     }
-    /* Style Clear button red */
+    /* Subtle ghost Clear button */
     div.st-key-clearbtn button {
-        background-color: #d32f2f !important;
-        color: white !important;
-        border: 1px solid #d32f2f !important;
+        background-color: #FFFFFF !important;
+        color: #374151 !important;
+        border: 1px solid #D1D5DB !important;
     }
     div.st-key-clearbtn button:hover {
-        background-color: #b71c1c !important;
-        border: 1px solid #b71c1c !important;
+        background-color: #F9FAFB !important;
+        border-color: #9CA3AF !important;
+        color: #111827 !important;
     }
-    /* Style Logout button orange */
+    /* Compact Logout pill button */
     div.st-key-logoutbtn button {
-        background-color: #FF9800 !important; /* Orange */
-        color: white !important;
+        background-color: #F3F4F6 !important;
+        color: #374151 !important;
+        border: 1px solid #E5E7EB !important;
         height: 32px !important;
-        padding: 0 10px !important;
+        padding: 0 12px !important;
         font-size: 0.8rem !important;
-        border-radius: 6px !important;
-        margin-top: 4px !important;
+        border-radius: 999px !important;
         font-weight: 600 !important;
         width: auto !important;
+        float: right;
     }
     div.st-key-logoutbtn button:hover {
-        background-color: #e65100 !important;
+        background-color: #E5E7EB !important;
+        color: #111827 !important;
     }
-    .stTextInput>div>div>input {
-        border-radius: 8px;
-    }
+    /* Inputs */
     .stTextArea>div>div>textarea {
-        border-radius: 8px;
+        border-radius: 10px;
+        border-color: #D1D5DB;
+        font-size: 0.95rem;
     }
-    .title {
+    [data-testid="stFileUploaderDropzone"] {
+        border-radius: 10px;
+        padding: 0.65rem 0.9rem;
+    }
+    /* Minimal footer */
+    .app-footer {
         text-align: center;
-        font-family: 'Inter', sans-serif;
-        color: #1E1E1E;
+        font-size: 0.8rem;
+        color: #9CA3AF;
+        margin-top: 1.5rem;
+        padding-top: 0.75rem;
+        border-top: 1px solid #F3F4F6;
     }
-    .subtitle {
-        text-align: center;
-        color: #666;
-        margin-bottom: 2rem;
+    .app-footer a {
+        color: #4B5563;
+        text-decoration: none;
+        font-weight: 500;
     }
-    /* Hide top header */
-    header {visibility: hidden;}
+    .app-footer a:hover {
+        color: #1B365D;
+        text-decoration: underline;
+    }
 </style>
 """, unsafe_allow_html=True)
 
@@ -571,93 +672,116 @@ if "auth_cookie_log" in st.session_state:
 
 
 def render_title():
-    st.markdown(f"<h1 class='title'>{icon_html}{html.escape(APP_NAME)} {APP_ICON}</h1>", unsafe_allow_html=True)
-    st.markdown(f"<p class='subtitle'>{html.escape(SUBTITLE)}</p>", unsafe_allow_html=True)
+    st.markdown(
+        f"""
+        <div class="app-hero">
+            <h1 class="app-title">{icon_html}{html.escape(APP_NAME)} {APP_ICON}</h1>
+            <p class="app-subtitle">{html.escape(SUBTITLE)}</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 def render_info_banner():
     safe_privacy_url = html.escape(privacy_url, quote=True)
     safe_tos_url = html.escape(tos_url, quote=True)
     safe_app_name = html.escape(APP_NAME)
-    st.markdown(f"""
-    <div style="
-        background: linear-gradient(135deg, #e8f4fd 0%, #f0e6ff 100%);
-        border-left: 4px solid #4285F4;
-        border-radius: 10px;
-        padding: 1.2rem 1.5rem;
-        margin-top: 2rem;
-        margin-bottom: 1.5rem;
-        font-size: 0.92rem;
-        line-height: 1.6;
-        color: #333;
-    ">
-        <p style="margin: 0 0 0.4rem 0; font-weight: 600; font-size: 1rem;">
-            {BANNER_LEAD}
-        </p>
-        <p style="margin: 0 0 0.8rem 0; font-size: 0.85rem; color: #555; font-style: italic;">
-            {BANNER_EG}
-        </p>
-        <p style="margin: 0 0 0.4rem 0; font-weight: 600;">Key Features:</p>
-        <ol style="margin: 0; padding-left: 1.4rem;">
-            <li>The app has no database and keeps no copy of your events. Your encrypted Google sign-in is kept in a browser cookie for up to 8 hours. Log Out removes it and revokes access.</li>
-            <li>{BANNER_FEAT_2}</li>
-            <li>{BANNER_FEAT_3}</li>
-            <li>View and manage the added appointments using Google Calendar App on mobile or desktop.</li>
-            <li>You can log out anytime or revoke permissions from your Google account settings for {safe_app_name}.</li>
-        </ol>
-        <p style="margin-top: 1rem; text-align: center;">
-            <a href="{safe_privacy_url}" target="_blank" rel="noopener noreferrer" style="color: #4285F4; text-decoration: none; font-weight: 600;">🔒 View Privacy Policy</a>
-            <span style="color: #ccc; margin: 0 10px;">|</span>
-            <a href="{safe_tos_url}" target="_blank" rel="noopener noreferrer" style="color: #4285F4; text-decoration: none; font-weight: 600;">📄 Terms of Service</a>
-        </p>
-    </div>
-    """, unsafe_allow_html=True)
+
+    with st.expander("ℹ️ How it works, Privacy & Limits", expanded=False):
+        st.markdown(
+            f"""
+            <div style="font-size: 0.88rem; line-height: 1.55; color: #374151;">
+                <p style="margin: 0 0 0.4rem 0; font-weight: 600;">{BANNER_LEAD}</p>
+                <p style="margin: 0 0 0.75rem 0; font-size: 0.83rem; color: #6B7280; font-style: italic;">{BANNER_EG}</p>
+                <ul style="margin: 0; padding-left: 1.25rem;">
+                    <li>No database: events go straight to your Google Calendar or download as a local <code>.ics</code> file. Signed-in sessions use an encrypted 8-hour cookie.</li>
+                    <li>{BANNER_FEAT_2}</li>
+                    <li>{BANNER_FEAT_3}</li>
+                    <li>Guest <code>.iCAL</code> mode allows up to {GUEST_RATE_LIMIT_MAX_REQUESTS} extractions per 10 minutes per device; signed-in accounts allow up to {RATE_LIMIT_DAILY_MAX}/day.</li>
+                    <li>You can log out anytime or revoke access for {safe_app_name} in your Google Account settings.</li>
+                </ul>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    st.markdown(
+        f"""
+        <div class="app-footer">
+            <a href="{safe_privacy_url}" target="_blank" rel="noopener noreferrer">Privacy Policy</a>
+            &nbsp;·&nbsp;
+            <a href="{safe_tos_url}" target="_blank" rel="noopener noreferrer">Terms of Service</a>
+            &nbsp;·&nbsp;
+            v{html.escape(APP_VERSION)}
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 if not can_use_app:
     render_title()
     if incoming_shared_payload:
         set_pending_share_cookie(incoming_shared_payload)
-        st.info("📲 Shared link/details received! Log in below or choose **get .iCAL** and your shared item will be pre-filled automatically.")
-    render_info_banner()
-    st.warning("Log in with your Google Account to save directly to Google Calendar, or continue without logging in to download an `.ics` file.")
+        st.info("📲 Shared item ready! Choose **Log In with Google** or **get .iCAL** below to pre-fill it.")
 
-    col_auth, col_ical = st.columns(2)
+    col_auth, col_ical = st.columns(2, gap="medium")
     with col_auth:
         try:
             login_url = get_login_url(app_mode)
-            st.markdown(f"### [🔗 Log In with Google]({login_url})")
-            st.caption("Saves directly to your dedicated Google Calendar.")
+            safe_login_url = html.escape(login_url, quote=True)
+            st.markdown(
+                f"""
+                <a class="action-card action-card-primary" href="{safe_login_url}">
+                    <p class="card-title">🔗 Log In with Google</p>
+                    <p class="card-sub">Save directly to your dedicated Google Calendar.</p>
+                </a>
+                """,
+                unsafe_allow_html=True,
+            )
         except Exception:
             logger.exception("Could not generate login URL.")
             st.error("Could not generate login URL. Please try again later.")
     with col_ical:
         ical_guest_url = f"?guest=ical&mode={app_mode}" if app_mode == "apartment" else "?guest=ical"
         st.markdown(
-            f'<h3><a href="{ical_guest_url}" target="_self" style="text-decoration: none;">📅 get .iCAL</a></h3>',
+            f"""
+            <a class="action-card action-card-secondary" href="{ical_guest_url}" target="_self">
+                <p class="card-title">📅 get .iCAL</p>
+                <p class="card-sub">No login needed · download an <code>.ics</code> file (3 / 10 min).</p>
+            </a>
+            """,
             unsafe_allow_html=True,
         )
-        st.caption("No login required. Downloads a standard `.ics` file for any calendar app.")
 
+    render_info_banner()
     st.stop()
 
-# --- Top Right Header (Logout for Google Auth, or Login option for Guest .iCAL) ---
+# --- Compact Top Bar ---
 if is_logged_in:
-    col_space, col_logout = st.columns([9, 2])
-    with col_logout:
+    col_status, col_action = st.columns([8, 3])
+    with col_status:
+        st.markdown(
+            f'<span class="mode-pill">● Google Calendar connected · {html.escape(DEFAULT_CALENDAR)}</span>',
+            unsafe_allow_html=True,
+        )
+    with col_action:
         logout_clicked = st.button("Log Out", key="logoutbtn")
 else:
     logout_clicked = False
-    col_guest_info, col_guest_login = st.columns([7, 4])
-    with col_guest_info:
-        st.caption(
-            f"📅 **Guest `.iCAL` Mode** (no Google login · up to {GUEST_RATE_LIMIT_MAX_REQUESTS} extractions / 10 min)"
+    col_status, col_action = st.columns([7, 4])
+    with col_status:
+        st.markdown(
+            f'<span class="mode-pill">📅 Guest .iCAL · {GUEST_RATE_LIMIT_MAX_REQUESTS} / 10 min</span>',
+            unsafe_allow_html=True,
         )
-    with col_guest_login:
+    with col_action:
         try:
             login_url = get_login_url(app_mode)
+            safe_login_url = html.escape(login_url, quote=True)
             st.markdown(
-                f'<div style="text-align: right;"><a href="{login_url}" style="font-size: 0.9rem; font-weight: 600; text-decoration: none;">🔗 Switch to Google Login</a></div>',
+                f'<div style="text-align: right; margin-top: 0.3rem;"><a href="{safe_login_url}" style="font-size: 0.85rem; font-weight: 600; color: #1B365D; text-decoration: none;">🔗 Google Login</a></div>',
                 unsafe_allow_html=True,
             )
         except Exception:
@@ -715,16 +839,16 @@ def clear_event_text():
     st.session_state.pop("last_ical_file", None)
 
 
-# Calculate dynamic height based on lines
+# Calculate dynamic height based on lines (compact default for mobile)
 current_text = st.session_state.get("event_text", "")
 num_lines = current_text.count("\n") + 1
-dynamic_height = max(150, min(num_lines * 24 + 40, 800))  # 150px min, 800px max
+dynamic_height = max(120, min(num_lines * 24 + 36, 480))
 
-input_label = "Paste an apartment listing URL or viewing invitation details:" if app_mode == "apartment" else "Paste an event URL or description:"
+input_label = "Paste an apartment listing URL or viewing details" if app_mode == "apartment" else "Paste an event URL or description"
 image_label = (
-    "Or select a picture from your gallery / PC (listing screenshot, invitation):"
+    "Or attach a picture (listing screenshot, invitation)"
     if app_mode == "apartment"
-    else "Or select a picture from your gallery / PC (event flyer, poster, screenshot):"
+    else "Or attach a picture (flyer, poster, screenshot)"
 )
 if is_ical_guest:
     button_label = "Get .iCAL"
@@ -765,11 +889,11 @@ if uploaded_image is not None:
         size_kb = uploaded_image.size / 1024
         size_str = f"{size_kb / 1024:.1f} MB" if size_kb >= 1024 else f"{size_kb:.0f} KB"
         safe_filename = uploaded_image.name.replace("`", "")
-        st.success(
-            f"✅ Upload complete — ready to capture: `{safe_filename}` "
-            f"({size_str} · {image_meta[0]}×{image_meta[1]} px)"
-        )
-        st.image(make_preview_image(uploaded_image.getvalue()), width=280)
+        col_thumb, col_meta = st.columns([1.2, 3.8], vertical_alignment="center")
+        with col_thumb:
+            st.image(make_preview_image(uploaded_image.getvalue()), width=110)
+        with col_meta:
+            st.success(f"✅ Ready: `{safe_filename}` ({size_str} · {image_meta[0]}×{image_meta[1]} px)")
 
 has_text = bool(event_input.strip())
 has_valid_image = (uploaded_image is not None) and (image_error is None)
