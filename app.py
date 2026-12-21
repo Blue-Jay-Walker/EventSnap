@@ -42,7 +42,7 @@ if not logging.getLogger().handlers:
 logger.setLevel(logging.INFO)
 
 # --- Configuration ---
-APP_VERSION = "8.4"
+APP_VERSION = "8.6"
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 RATE_LIMIT_COOLDOWN_SECONDS = 3
 RATE_LIMIT_DAILY_MAX = 30
@@ -105,7 +105,7 @@ if st.query_params.get("page") == "privacy":
     st.markdown(
         "- **Google Calendar Mode (Signed In):** Your events are written directly to YOUR Google Calendar. Login is "
         "handled by Google OAuth, and your sign-in session is stored in a temporary browser cookie. Clicking "
-        "**Log Out** ends your session and revokes access with Google.\n"
+        "**Log Out** ends your local session and removes the cookie (you can revoke app access anytime in your Google Account settings).\n"
         "- **Guest `.iCAL` Mode (No Login):** No Google account or OAuth permissions are requested. Extracted events "
         "are generated in memory as a standard `.ics` (iCalendar) file and pushed directly to your device for download. "
         "To enforce the guest anti-abuse limit (3 extractions per 10 minutes per device), the app uses a random "
@@ -835,7 +835,11 @@ def render_info_banner():
 
 if not can_use_app:
     render_title()
-    if incoming_shared_payload:
+    if st.session_state.pop("just_logged_out", False):
+        # Execute browser cookie deletion on this clean logged-out render
+        clear_all_auth_cookies()
+        st.success("You have been logged out and your browser sign-in cookie has been removed.")
+    elif incoming_shared_payload:
         set_pending_share_cookie(incoming_shared_payload)
         st.info("📲 Shared item ready! Choose **Log In with Google** or **get .iCAL** below to pre-fill it.")
 
@@ -877,6 +881,17 @@ if not can_use_app:
     render_info_banner()
     st.stop()
 
+def _handle_logout():
+    """Clear local session state BEFORE the next script rerun (without revoking Google OAuth permissions)."""
+    st.session_state["credentials"] = None
+    st.session_state["logged_out"] = True
+    st.session_state["just_logged_out"] = True
+    st.session_state.pop("google_tokens", None)
+    st.session_state.pop("user_id_hash", None)
+    st.session_state.pop("oauth_pkce_verifier", None)
+    st.session_state.pop("oauth_state", None)
+
+
 # --- Compact Top Bar ---
 if is_logged_in:
     col_status, col_action = st.columns([8, 3])
@@ -886,9 +901,8 @@ if is_logged_in:
             unsafe_allow_html=True,
         )
     with col_action:
-        logout_clicked = st.button("Log Out", key="logoutbtn")
+        st.button("Log Out", key="logoutbtn", on_click=_handle_logout)
 else:
-    logout_clicked = False
     col_status, col_action = st.columns([7, 4])
     with col_status:
         st.markdown(
@@ -905,40 +919,6 @@ else:
             )
         except Exception:
             pass
-
-if logout_clicked:
-    # Attempt to revoke the Google OAuth token before clearing session
-    tokens = st.session_state.get("google_tokens")
-    revoked_msg = None
-    if tokens:
-        token_to_revoke = tokens.get("refresh_token") or tokens.get("access_token")
-        if token_to_revoke:
-            revoked = revoke_token(token_to_revoke)
-            if revoked:
-                revoked_msg = "Google access has been revoked."
-            else:
-                revoked_msg = "Could not revoke Google access automatically. You can revoke it manually in your Google Account security settings."
-
-    st.session_state["credentials"] = None
-    st.session_state["logged_out"] = True
-    st.session_state.pop("google_tokens", None)
-    st.session_state.pop("user_id_hash", None)
-    st.session_state.pop("oauth_pkce_verifier", None)
-
-    # Render cookie-deletion script WITHOUT calling st.rerun() so the browser executes it
-    clear_all_auth_cookies()
-
-    render_title()
-    st.success("You have been logged out and your browser sign-in cookie has been removed.")
-    if revoked_msg:
-        st.info(revoked_msg)
-    try:
-        login_url = get_login_url(app_mode)
-        st.markdown(f"### [🔗 Log In Again with Google]({login_url})")
-    except Exception:
-        logger.exception("Could not generate login URL after logout.")
-    render_info_banner()
-    st.stop()
 
 # --- Main App Title ---
 render_title()

@@ -21,7 +21,7 @@
     <h2>Data Storage &amp; Sessions</h2>
     <p>The app has no database and keeps no copy of your events or uploaded images. Depending on the mode you choose:</p>
     <ul>
-        <li><strong>Google Calendar Mode (Signed In):</strong> Your events are written directly to YOUR Google Calendar. Login is handled by Google OAuth, and your sign-in session is stored in a temporary browser cookie. Clicking <strong>Log Out</strong> ends your session and revokes access with Google.</li>
+        <li><strong>Google Calendar Mode (Signed In):</strong> Your events are written directly to YOUR Google Calendar. Login is handled by Google OAuth, and your sign-in session is stored in a temporary browser cookie. Clicking <strong>Log Out</strong> ends your local session and removes the cookie (you can revoke app access anytime in your Google Account settings).</li>
         <li><strong>Guest .iCAL Mode (No Login):</strong> No Google account or OAuth permissions are requested. Extracted events are generated in memory as a standard <code>.ics</code> (iCalendar) file and pushed directly to your device for download. To enforce guest anti-abuse limits (3 extractions per 10 minutes per device; 120 guest extractions per hour globally), the app uses a random device cookie and keeps a short-lived in-memory hash of the device and request IP.</li>
     </ul>
 
