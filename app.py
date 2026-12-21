@@ -33,7 +33,7 @@ from calendar_api import (
 logger = logging.getLogger(__name__)
 
 # --- Mode Resolution & Configuration ---
-APP_VERSION = "7.0"
+APP_VERSION = "7.1"
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 RATE_LIMIT_COOLDOWN_SECONDS = 5
 RATE_LIMIT_DAILY_MAX = 30
@@ -575,11 +575,12 @@ event_input = st.text_area(
     max_chars=5000,
 )
 
-# Native full-width uploader so Streamlit's live upload progress bar, filename, and errors are always visible
+# Omit strict `type=` filter: Android Chrome / Gallery content:// URIs often get silently rejected
+# by react-dropzone's extension/MIME matcher. Actual file bytes are strictly validated below via inspect_image().
 uploaded_image = st.file_uploader(
     image_label,
-    type=["png", "jpg", "jpeg", "webp", "gif", "heic", "heif"],
     key=f"event_image_{st.session_state['uploader_key']}",
+    help="Supports JPG, PNG, HEIC/HEIF, WEBP, GIF (max 10 MB).",
 )
 
 image_error = None
