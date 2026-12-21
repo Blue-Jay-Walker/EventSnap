@@ -38,61 +38,34 @@ from ical_helper import generate_ics, build_ics_filename
 
 logger = logging.getLogger(__name__)
 
-# --- Mode Resolution & Configuration ---
-APP_VERSION = "7.5"
+# --- Configuration ---
+APP_VERSION = "7.7"
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 RATE_LIMIT_COOLDOWN_SECONDS = 5
 RATE_LIMIT_DAILY_MAX = 30
 GUEST_RATE_LIMIT_MAX_REQUESTS = 3
 GUEST_RATE_LIMIT_WINDOW_SECONDS = 10 * 60  # 10 minutes
 
-raw_mode = st.query_params.get("mode", "event")
-if isinstance(raw_mode, list):
-    raw_mode = raw_mode[0] if raw_mode else "event"
-app_mode = "apartment" if raw_mode == "apartment" else "event"
+app_mode = "event"
+APP_NAME = "EventSnap"
+APP_ICON = "📅"
+DEFAULT_CALENDAR = "Events to Decide"
+TEXT_PLACEHOLDER = "e.g. Photography workshop in Zurich on June 15, 6-9pm\nOR\nhttps://eventbrite.com/..."
+SUBTITLE = f"Capture interesting events directly to your calendar. · v{APP_VERSION}"
 
-if app_mode == "apartment":
-    APP_NAME = "HomeSnap"
-    APP_ICON = "🏠"
-    DEFAULT_CALENDAR = "Apartment Visits"
-    TEXT_PLACEHOLDER = "e.g. Viewing on Friday July 3rd at 6pm, rent is 2200 CHF at Bahnhofstrasse 10\nOR\nhttps://flatfox.ch/..."
-    SUBTITLE = f"Capture apartment search viewings directly to your calendar. · v{APP_VERSION}"
-
-    BANNER_LEAD = "Think of it as a Pocket where you throw in details about apartment viewings and visits in a separate Google Calendar."
-    BANNER_EG = "e.g. an email confirmation with viewing details, a URL from flatfox.ch or homegate.ch, or a screenshot/photo of a listing? Just paste or upload it."
-    BANNER_FEAT_2 = (
-        "Apartment listing URLs (fetched by our server), description text, and uploaded images are processed by a "
-        "third-party AI service (Anthropic API). Anthropic retains API data for up to 30 days for safety monitoring "
-        'and does not use commercial API data to train models (<a href="https://www.anthropic.com/legal/privacy" '
-        'target="_blank" rel="noopener noreferrer" style="color: #4285F4;">Anthropic Privacy Policy</a>). '
-        "Do not submit highly sensitive personal information."
-    )
-    BANNER_FEAT_3 = (
-        f"It creates a separate calendar '{DEFAULT_CALENDAR}' (or 'Events to Decide' for general events), leaving "
-        "your main Calendar untouched. The app can read the <em>names</em> of your calendars to find its own. "
-        "You can even use a different Google account if you want."
-    )
-else:
-    APP_NAME = "EventSnap"
-    APP_ICON = "📅"
-    DEFAULT_CALENDAR = "Events to Decide"
-    TEXT_PLACEHOLDER = "e.g. Photography workshop in Zurich on June 15, 6-9pm\nOR\nhttps://eventbrite.com/..."
-    SUBTITLE = f"Capture interesting events directly to your calendar. · v{APP_VERSION}"
-
-    BANNER_LEAD = "Think of it as a Pocket where you throw in infos. about interesting events in a separate Google Calendar."
-    BANNER_EG = "e.g. an email with 5 events at your club or uni, a URL from meetup.com, or a photo/screenshot of a flyer or poster? Just paste or upload it."
-    BANNER_FEAT_2 = (
-        "Event URLs (fetched by our server), text, and uploaded images are processed by a third-party AI service "
-        "(Anthropic API). Anthropic retains API data for up to 30 days for safety monitoring and does not use "
-        'commercial API data to train models (<a href="https://www.anthropic.com/legal/privacy" target="_blank" '
-        'rel="noopener noreferrer" style="color: #4285F4;">Anthropic Privacy Policy</a>). '
-        "Do not submit highly sensitive personal information."
-    )
-    BANNER_FEAT_3 = (
-        f"It creates a separate calendar '{DEFAULT_CALENDAR}' (and may also create an 'Apartment Visits' calendar "
-        "for apartment viewings), leaving your main Calendar untouched. The app can read the <em>names</em> of your "
-        "calendars to find its own. You can even use a different Google account if you want."
-    )
+BANNER_LEAD = "Think of it as a Pocket where you throw in info about interesting events in a separate Google Calendar."
+BANNER_EG = "e.g. an email with 5 events at your club or uni, a URL from meetup.com, or a photo/screenshot of a flyer or poster? Just paste or upload it."
+BANNER_FEAT_2 = (
+    "Event URLs (fetched by our server), text, and uploaded images are processed by a third-party AI service "
+    "(Anthropic API). Anthropic retains API data for up to 30 days for safety monitoring and does not use "
+    'commercial API data to train models (<a href="https://www.anthropic.com/legal/privacy" target="_blank" '
+    'rel="noopener noreferrer" style="color: #4285F4;">Anthropic Privacy Policy</a>). '
+    "Do not submit highly sensitive personal information."
+)
+BANNER_FEAT_3 = (
+    f"It creates a separate calendar '{DEFAULT_CALENDAR}', leaving your main Calendar untouched. "
+    "The app can read the <em>names</em> of your calendars to find its own. You can even use a different Google account if you want."
+)
 
 # --- Page Config & Mobile Styling ---
 st.set_page_config(page_title=APP_NAME, page_icon=APP_ICON, layout="centered")
@@ -112,52 +85,65 @@ try:
 except Exception:
     base_url = "http://localhost:8501"
 
-privacy_url = f"{base_url}/?page=privacy&mode={app_mode}"
-tos_url = f"{base_url}/?page=tos&mode={app_mode}"
+privacy_url = f"{base_url}/?page=privacy"
+tos_url = f"{base_url}/?page=tos"
 
 if st.query_params.get("page") == "privacy":
     st.title(f"Privacy Policy for {APP_NAME}")
     st.write("This application is designed with privacy and security in mind. Please review how your data is handled below:")
 
-    st.subheader("Data Storage & Browser Cookies")
+    st.subheader("Data Storage & Sessions")
     st.write(
-        "The app has no database and keeps no copy of your events. Your events are written directly to YOUR Google "
-        "Calendar. Login is handled by Google OAuth, and your encrypted Google sign-in token is kept in a browser "
-        "cookie for up to 8 hours. Clicking **Log Out** removes the cookie and revokes access with Google."
+        "The app has no database and keeps no copy of your events or uploaded images. Depending on the mode you choose:"
+    )
+    st.markdown(
+        "- **Google Calendar Mode (Signed In):** Your events are written directly to YOUR Google Calendar. Login is "
+        "handled by Google OAuth, and your sign-in session is stored in a temporary browser cookie. Clicking "
+        "**Log Out** ends your session and revokes access with Google.\n"
+        "- **Guest `.iCAL` Mode (No Login):** No Google account or OAuth permissions are requested. Extracted events "
+        "are generated in memory as a standard `.ics` (iCalendar) file and pushed directly to your device for download. "
+        "To enforce the guest anti-abuse limit (3 extractions per 10 minutes per device), the app uses a random "
+        "device cookie and keeps a short-lived in-memory hash of the device and request IP for 10 minutes only."
+    )
+
+    st.subheader("Device Timezone Detection")
+    st.write(
+        "The app reads your browser's reported IANA timezone (e.g., `Europe/Zurich`) to resolve relative dates like "
+        "'tomorrow' and generate accurate local/UTC timestamps for Google Calendar and `.ics` files. It is not stored."
     )
 
     st.subheader("Third-Party AI Processing")
     st.markdown(
-        "The URLs, text, and **uploaded images** you submit are processed by a third-party AI service "
-        "(**Anthropic API**). Anthropic retains commercial API data for up to 30 days for safety monitoring and does "
-        "not use commercial API data to train models. See "
+        "In both Google Calendar mode and Guest `.iCAL` mode, the URLs, text, and **uploaded images** you submit are "
+        "processed by a third-party AI service (**Anthropic API**). Anthropic retains commercial API data for up to "
+        "30 days for safety monitoring and does not use commercial API data to train models. See "
         "[Anthropic's Privacy Policy](https://www.anthropic.com/legal/privacy) for full details. "
         "Do not submit highly sensitive personal information."
     )
 
     st.subheader("Server-Side URL Fetching")
     st.write(
-        "URLs you paste are fetched by our server so that event or apartment listing details can be read and extracted."
+        "URLs you paste are fetched by our server so that event details can be read and extracted."
     )
 
-    st.subheader("Dedicated Calendar & Permissions")
+    st.subheader("Dedicated Calendar & Permissions (Google Login Only)")
     st.write(
-        f"A new calendar named **'{DEFAULT_CALENDAR}'** will be created and used to add items. Your main Calendar "
-        "remains completely untouched. The app can read the *names* of your calendars to find its own, and may also "
-        "create an **'Apartment Visits'** calendar for apartment viewings (or **'Events to Decide'** for general "
-        "events). You can even use a different Google account if you want."
+        f"If you choose to sign in with Google, a dedicated calendar named **'{DEFAULT_CALENDAR}'** will be created "
+        "and used to add items, leaving your main Calendar untouched. The app can read the *names* of your calendars "
+        "to find its own. If you use **Guest `.iCAL` Mode**, no Google Calendar access is requested at all."
     )
 
     st.subheader("Hosting & Technical Logs")
     st.write(
         "The app is hosted on Streamlit Community Cloud (which sets its own analytics cookies and keeps technical "
         "logs) or Google Cloud Run (which keeps standard HTTP technical logs). The app itself logs only error "
-        "messages, and uses a keyed hash of your primary calendar ID in memory solely for per-account rate limiting."
+        "messages, and uses keyed hashes in memory solely for per-account (signed-in) and per-device (guest) rate limiting."
     )
 
     st.subheader("Full Control")
     st.write(
-        f"You can click **Log Out** at any time or revoke permissions for {APP_NAME} via your Google Account settings."
+        f"You can use **Guest `.iCAL` Mode** without linking any account, or if signed in, click **Log Out** at any "
+        f"time or revoke permissions for {APP_NAME} via your Google Account settings."
     )
 
     st.write("---")
@@ -172,7 +158,7 @@ if st.query_params.get("page") == "tos":
     st.write("To ensure availability and manage API costs, the following constraints are enforced per Google account (per running server instance):")
     st.markdown("- **Input Length Limit:** Text submissions are capped at a maximum of **5,000 characters**.")
     st.markdown("- **Image Upload Limit:** Uploaded images are capped at **10 MB** and **65 megapixels**.")
-    st.markdown("- **Scraping Limits:** A maximum of **3 listing/event URLs** will be processed per capture submission.")
+    st.markdown("- **Scraping Limits:** A maximum of **3 event URLs** will be processed per capture submission.")
     st.markdown(f"- **Rate Limiting:** A minimum cooldown period of **{RATE_LIMIT_COOLDOWN_SECONDS} seconds** is enforced between consecutive capture submissions.")
     st.markdown(f"- **Daily Account Limit:** Signed-in accounts are limited to **{RATE_LIMIT_DAILY_MAX} capture requests per day** (UTC, tracked in-memory per server instance).")
     st.markdown(f"- **Guest (`.iCAL`) Limit:** Unauthenticated devices are limited to **{GUEST_RATE_LIMIT_MAX_REQUESTS} extractions per 10 minutes**.")
@@ -218,14 +204,24 @@ st.markdown("""
         margin: 0;
         line-height: 1.2;
     }
+    .app-tagline {
+        font-size: 0.98rem;
+        font-weight: 500;
+        color: #1F2937;
+        margin: 0.4rem 0 0.15rem 0;
+    }
     .app-subtitle {
-        font-size: 0.92rem;
+        font-size: 0.85rem;
         color: #6B7280;
-        margin: 0.35rem 0 0 0;
+        margin: 0.15rem 0 0 0;
     }
     /* Landing action cards */
     .action-card {
-        display: block;
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        min-height: 92px;
+        box-sizing: border-box;
         text-decoration: none !important;
         border-radius: 12px;
         padding: 1rem 1.15rem;
@@ -676,6 +672,7 @@ def render_title():
         f"""
         <div class="app-hero">
             <h1 class="app-title">{icon_html}{html.escape(APP_NAME)} {APP_ICON}</h1>
+            <p class="app-tagline">Don't create calendar entries, capture them! URL, Picture, or free text.</p>
             <p class="app-subtitle">{html.escape(SUBTITLE)}</p>
         </div>
         """,
@@ -695,7 +692,7 @@ def render_info_banner():
                 <p style="margin: 0 0 0.4rem 0; font-weight: 600;">{BANNER_LEAD}</p>
                 <p style="margin: 0 0 0.75rem 0; font-size: 0.83rem; color: #6B7280; font-style: italic;">{BANNER_EG}</p>
                 <ul style="margin: 0; padding-left: 1.25rem;">
-                    <li>No database: events go straight to your Google Calendar or download as a local <code>.ics</code> file. Signed-in sessions use an encrypted 8-hour cookie.</li>
+                    <li>No database: events go straight to your Google Calendar or download as a local <code>.ics</code> file.</li>
                     <li>{BANNER_FEAT_2}</li>
                     <li>{BANNER_FEAT_3}</li>
                     <li>Guest <code>.iCAL</code> mode allows up to {GUEST_RATE_LIMIT_MAX_REQUESTS} extractions per 10 minutes per device; signed-in accounts allow up to {RATE_LIMIT_DAILY_MAX}/day.</li>
@@ -726,10 +723,20 @@ if not can_use_app:
         set_pending_share_cookie(incoming_shared_payload)
         st.info("📲 Shared item ready! Choose **Log In with Google** or **get .iCAL** below to pre-fill it.")
 
+    # Generate login URL (and its hidden PKCE cookie iframe) BEFORE columns so both cards align cleanly
+    login_url = None
+    login_url_error = False
+    try:
+        login_url = get_login_url(app_mode)
+    except Exception:
+        logger.exception("Could not generate login URL.")
+        login_url_error = True
+
     col_auth, col_ical = st.columns(2, gap="medium")
     with col_auth:
-        try:
-            login_url = get_login_url(app_mode)
+        if login_url_error or not login_url:
+            st.error("Could not generate login URL. Please try again later.")
+        else:
             safe_login_url = html.escape(login_url, quote=True)
             st.markdown(
                 f"""
@@ -740,14 +747,10 @@ if not can_use_app:
                 """,
                 unsafe_allow_html=True,
             )
-        except Exception:
-            logger.exception("Could not generate login URL.")
-            st.error("Could not generate login URL. Please try again later.")
     with col_ical:
-        ical_guest_url = f"?guest=ical&mode={app_mode}" if app_mode == "apartment" else "?guest=ical"
         st.markdown(
-            f"""
-            <a class="action-card action-card-secondary" href="{ical_guest_url}" target="_self">
+            """
+            <a class="action-card action-card-secondary" href="?guest=ical" target="_self">
                 <p class="card-title">📅 get .iCAL</p>
                 <p class="card-sub">No login needed · download an <code>.ics</code> file (3 / 10 min).</p>
             </a>
@@ -825,7 +828,7 @@ if logout_clicked:
 render_title()
 
 if st.session_state.pop("share_loaded_notice", False):
-    st.info("📲 Shared content loaded! Add any extra notes (such as a viewing date/time) if needed, or tap Capture below.")
+    st.info("📲 Shared content loaded! Edit if needed, or tap Capture below.")
 
 if "event_text" not in st.session_state:
     st.session_state["event_text"] = ""
@@ -844,16 +847,9 @@ current_text = st.session_state.get("event_text", "")
 num_lines = current_text.count("\n") + 1
 dynamic_height = max(120, min(num_lines * 24 + 36, 480))
 
-input_label = "Paste an apartment listing URL or viewing details" if app_mode == "apartment" else "Paste an event URL or description"
-image_label = (
-    "Or attach a picture (listing screenshot, invitation)"
-    if app_mode == "apartment"
-    else "Or attach a picture (flyer, poster, screenshot)"
-)
-if is_ical_guest:
-    button_label = "Get .iCAL"
-else:
-    button_label = "Capture Viewing" if app_mode == "apartment" else "Capture Event"
+input_label = "Paste an event URL or description"
+image_label = "Or attach a picture (flyer, poster, screenshot)"
+button_label = "Get .iCAL" if is_ical_guest else "Capture Event"
 
 event_input = st.text_area(
     input_label,
@@ -915,12 +911,8 @@ with col_btn2:
     )
 
 if submitted:
-    input_error = (
-        "Please enter a URL, viewing details, or select a picture."
-        if app_mode == "apartment"
-        else "Please enter a URL, event description, or select a picture."
-    )
-    spinner_msg = "Extracting viewing details..." if app_mode == "apartment" else "Extracting event details..."
+    input_error = "Please enter a URL, event description, or select a picture."
+    spinner_msg = "Extracting event details..."
 
     if not event_input.strip() and uploaded_image is None:
         st.error(input_error)
@@ -996,26 +988,19 @@ if submitted:
                     else:
                         st.write(f"✅ Validated {len(details_list)} calendar entry(s). Saving to Google Calendar...")
 
-                        # 2. Save each extracted event with smart calendar routing
+                        # 2. Save each extracted event to Google Calendar
                         service = get_calendar_service(st.session_state["credentials"])
-                        calendar_id_cache = {}
+                        calendar_id = get_or_create_calendar(
+                            service,
+                            DEFAULT_CALENDAR,
+                            user_timezone=user_timezone,
+                        )
                         added_count = 0
                         failed_count = 0
 
                         for idx, details in enumerate(details_list, start=1):
-                            is_apartment_entry = (app_mode == "apartment") or (details.category == "Apartment Viewing")
-                            target_calendar = "Apartment Visits" if is_apartment_entry else "Events to Decide"
-                            entry_type = "Viewing" if is_apartment_entry else "Event"
-
-                            st.subheader(f"{entry_type} #{idx}")
+                            st.subheader(f"Event #{idx}")
                             try:
-                                if target_calendar not in calendar_id_cache:
-                                    calendar_id_cache[target_calendar] = get_or_create_calendar(
-                                        service,
-                                        target_calendar,
-                                        user_timezone=user_timezone,
-                                    )
-                                calendar_id = calendar_id_cache[target_calendar]
                                 event_link = add_event_to_calendar(
                                     service,
                                     calendar_id,
@@ -1023,11 +1008,11 @@ if submitted:
                                     user_timezone=user_timezone,
                                 )
                                 added_count += 1
-                                st.success(f"🎉 {entry_type} #{idx} added to '{target_calendar}' calendar! [View in Google Calendar]({event_link})")
+                                st.success(f"🎉 Event #{idx} added to '{DEFAULT_CALENDAR}' calendar! [View in Google Calendar]({event_link})")
                             except Exception:
                                 failed_count += 1
                                 logger.exception(f"Failed to add event #{idx} to calendar.")
-                                st.error(f"Failed to add {entry_type} #{idx} to calendar. Please check your Google connection and try again.")
+                                st.error(f"Failed to add Event #{idx} to calendar. Please check your Google connection and try again.")
                             with st.expander("Extracted Details", expanded=False):
                                 st.json(details.model_dump())
 

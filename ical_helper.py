@@ -1,4 +1,4 @@
-"""RFC 5545 iCalendar (.ics) file generator for EventSnap & HomeSnap."""
+"""RFC 5545 iCalendar (.ics) file generator for EventSnap."""
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import re
@@ -60,16 +60,6 @@ def _build_description(event_details) -> str:
         f"Source: {event_details.source_url or 'Manual Text Input'}"
     )
 
-    if event_details.category == "Apartment Viewing":
-        available_from = getattr(event_details, "available_from", None) or ""
-        monthly_rent = getattr(event_details, "monthly_rent", None) or ""
-        source = getattr(event_details, "source", None) or ""
-        description_text += (
-            f"\n\nAvailable From: {available_from}\n"
-            f"Monthly Rent: {monthly_rent}\n"
-            f"Source Platform: {source}"
-        )
-
     if event_details.location and event_details.location.lower() != "online":
         encoded_location = urllib.parse.quote(event_details.location)
         maps_link = f"https://www.google.com/maps/search/?api=1&query={encoded_location}"
@@ -93,7 +83,7 @@ def generate_ics(events_list: list, user_timezone: str = DEFAULT_TZ_NAME) -> byt
     lines = [
         "BEGIN:VCALENDAR",
         "VERSION:2.0",
-        "PRODID:-//EventSnap//EventSnap & HomeSnap//EN",
+        "PRODID:-//EventSnap//EventSnap//EN",
         "CALSCALE:GREGORIAN",
         "METHOD:PUBLISH",
     ]
@@ -105,11 +95,7 @@ def generate_ics(events_list: list, user_timezone: str = DEFAULT_TZ_NAME) -> byt
         end_date = details.end_date or start_date
         end_time = details.end_time
 
-        default_duration = (
-            timedelta(minutes=30)
-            if details.category == "Apartment Viewing"
-            else timedelta(hours=2)
-        )
+        default_duration = timedelta(hours=2)
 
         start_dt = None
         if start_time:

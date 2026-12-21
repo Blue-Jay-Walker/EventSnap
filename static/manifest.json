@@ -1,8 +1,8 @@
 {
   "id": "/",
-  "name": "EventSnap & HomeSnap",
+  "name": "EventSnap",
   "short_name": "EventSnap",
-  "description": "Capture events and apartment rental viewings from URLs or text directly to Google Calendar.",
+  "description": "Don't create calendar entries, capture them! Extract events from URLs, pictures, or free text directly to your calendar.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
@@ -37,17 +37,17 @@
   ],
   "shortcuts": [
     {
-      "name": "EventSnap (Capture Event)",
+      "name": "Capture Event",
       "short_name": "Event",
       "description": "Capture an event into Events to Decide",
       "url": "/",
       "icons": [{ "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" }]
     },
     {
-      "name": "HomeSnap (Apartment Viewing)",
-      "short_name": "Viewing",
-      "description": "Capture an apartment viewing into Apartment Visits",
-      "url": "/?mode=apartment",
+      "name": "Get .iCAL (No Login)",
+      "short_name": "get .iCAL",
+      "description": "Extract an event and download an .ics file without logging in",
+      "url": "/?guest=ical",
       "icons": [{ "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" }]
     }
   ],
