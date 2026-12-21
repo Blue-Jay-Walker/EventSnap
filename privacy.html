@@ -7,33 +7,40 @@
     <style>
         body { font-family: sans-serif; line-height: 1.6; color: #333; max-width: 800px; margin: 0 auto; padding: 2rem; }
         h1 { color: #1E1E1E; }
-        h2 { color: #4285F4; margin-top: 2rem; }
+        h2 { color: #2563EB; margin-top: 2rem; }
         p { margin-bottom: 1rem; }
         ul { margin-bottom: 1rem; padding-left: 1.5rem; }
         li { margin-bottom: 0.5rem; }
-        a { color: #4285F4; }
+        a { color: #2563EB; }
     </style>
 </head>
 <body>
-    <h1>Privacy Policy for EventSnap &amp; HomeSnap</h1>
+    <h1>Privacy Policy for EventSnap</h1>
     <p>This application is designed with privacy and security in mind. Please review how your data is handled below:</p>
 
-    <h2>Data Storage &amp; Browser Cookies</h2>
-    <p>The app has no database and keeps no copy of your events. Your events are stored directly in YOUR Google Calendar. Login is handled securely by Google OAuth, and your encrypted Google sign-in token is kept in a browser cookie for up to 8 hours. Clicking <strong>Log Out</strong> removes it and revokes access with Google.</p>
+    <h2>Data Storage &amp; Sessions</h2>
+    <p>The app has no database and keeps no copy of your events or uploaded images. Depending on the mode you choose:</p>
+    <ul>
+        <li><strong>Google Calendar Mode (Signed In):</strong> Your events are written directly to YOUR Google Calendar. Login is handled by Google OAuth, and your sign-in session is stored in a temporary browser cookie. Clicking <strong>Log Out</strong> ends your session and revokes access with Google.</li>
+        <li><strong>Guest .iCAL Mode (No Login):</strong> No Google account or OAuth permissions are requested. Extracted events are generated in memory as a standard <code>.ics</code> (iCalendar) file and pushed directly to your device for download. To enforce guest anti-abuse limits (3 extractions per 10 minutes per device; 120 guest extractions per hour globally), the app uses a random device cookie and keeps a short-lived in-memory hash of the device and request IP.</li>
+    </ul>
+
+    <h2>Device Timezone Detection</h2>
+    <p>The app reads your browser's reported IANA timezone to resolve relative dates like "tomorrow" and generate accurate timestamps for Google Calendar and <code>.ics</code> files. It is not stored.</p>
 
     <h2>Third-Party AI Processing</h2>
-    <p>The URLs, text, and <strong>uploaded images</strong> you submit are processed by a third-party AI service (<strong>Anthropic API</strong>). Anthropic retains commercial API data for up to 30 days for safety monitoring and does not use commercial API data to train models. Review <a href="https://www.anthropic.com/legal/privacy" target="_blank" rel="noopener noreferrer">Anthropic's Privacy Policy</a> for details. Do not submit highly sensitive personal information.</p>
+    <p>In both Google Calendar mode and Guest <code>.iCAL</code> mode, the URLs, text, and <strong>uploaded images</strong> you submit are processed by a third-party AI service (<strong>Anthropic API</strong>). Anthropic retains commercial API data for up to 30 days for safety monitoring and does not use commercial API data to train models. Review <a href="https://www.anthropic.com/legal/privacy" target="_blank" rel="noopener noreferrer">Anthropic's Privacy Policy</a> for details. Do not submit highly sensitive personal information.</p>
 
     <h2>Server-Side URL Fetching</h2>
-    <p>URLs you paste are fetched by our server to read the event or apartment listing details.</p>
+    <p>URLs you paste are fetched by our server so that event details can be read and extracted.</p>
 
-    <h2>Dedicated Calendar &amp; Permissions</h2>
-    <p>A new calendar named <strong>"Events to Decide"</strong> (or <strong>"Apartment Visits"</strong> for apartment viewings) will be created and used to add items. Your main Calendar remains completely untouched. The app can read the <em>names</em> of your calendars to find its own. You can even use a different Google account if you want.</p>
+    <h2>Dedicated Calendar &amp; Permissions (Google Login Only)</h2>
+    <p>If you sign in with Google, a dedicated calendar named <strong>"Events to Decide"</strong> will be created and used to add items, leaving your main Calendar untouched. The app can read the <em>names</em> of your calendars to find its own. If you use <strong>Guest .iCAL Mode</strong>, no Google Calendar access is requested at all.</p>
 
     <h2>Hosting &amp; Technical Logs</h2>
-    <p>The app may be hosted on Streamlit Community Cloud (which sets its own analytics cookies and keeps technical logs) or Google Cloud Run (which keeps standard HTTP technical logs). The app itself logs only error messages.</p>
+    <p>The app may be hosted on Streamlit Community Cloud (which sets its own analytics cookies and keeps technical logs) or Google Cloud Run (which keeps standard HTTP technical logs). The app logs error messages and aggregate monthly guest usage counters (reset on the 1st of each month) with no personal data.</p>
 
     <h2>Full Control</h2>
-    <p>You can log out anytime or revoke permissions for EventSnap via your Google Account settings.</p>
+    <p>You can use Guest <code>.iCAL</code> Mode without linking any account, or if signed in, click <strong>Log Out</strong> anytime or revoke permissions for EventSnap via your Google Account settings.</p>
 </body>
 </html>

@@ -1,53 +1,45 @@
-# HomeSnap 🏠 & EventSnap 📸
+# EventSnap 📅
 
-A secure, stateless Streamlit Progressive Web App (PWA) that extracts events and apartment viewing details from text or URLs using Anthropic (`claude-haiku-5-5`), adding them directly to your Google Calendar.
+Don't create calendar entries, capture them! A secure, stateless Streamlit Progressive Web App (PWA) that extracts event details from URLs, pictures/flyers (including HEIC/HEIF), or free text using Anthropic (`claude-haiku-5-5`) — saving directly to Google Calendar or exporting a standard `.ics` (iCalendar) file without logging in.
 
 ---
 
 ## 🌟 Key Features
 
-* **Multi-Mode & Smart Calendar Routing:** Access the app in **Event Mode (EventSnap)** or **Apartment Hunting Mode (HomeSnap)** via query parameters (`?mode=apartment`). Extracted items classified as `"Apartment Viewing"` are automatically routed to `"Apartment Visits"`, while general events go to `"Events to Decide"`.
-* **Android PWA & Web Share Target:** Installable as a Progressive Web App on Android (Chrome / Samsung Internet / Edge) and Desktop Chrome. Share URLs or text directly from Flatfox, Homegate, WhatsApp, Gmail, or Chrome into **EventSnap** via the system Share Sheet.
-* **Smart LLM Extraction:** Automatically parses titles, prices/rents, locations, and descriptions. Uses your local timezone context to correctly resolve relative descriptions like *"Tomorrow at 18:30"* or *"Tonight"*.
-* **Unified Context Merging:** Send a listing URL and a separate viewing date/time text block in the same paste; the app automatically scrapes the webpage and correlates it with your visit schedule into a single calendar entry.
-* **Persistent Login:** An encrypted 8-hour browser cookie preserves your session across tab closures, silently refreshing expired tokens in the background. Clicking **Log Out** deletes the cookie and revokes access.
-* **Stateless & Private:** The app requests the least-privilege scope (`calendar.app.created`), meaning it **cannot** read or edit your primary personal calendar. No user credentials or event details are stored on any backend database.
-* **Production-Ready Security:** Hardened against Cross-Site Request Forgery (CSRF) via cryptographic state signatures and protected from Server-Side Request Forgery (SSRF) during URL scraping.
+* **Two Capture Modes:**
+  * **Google Calendar Mode:** Sign in with Google OAuth (PKCE) to save events directly into a dedicated `"Events to Decide"` Google Calendar, leaving your primary calendar untouched.
+  * **Guest `.iCAL` Mode (`?guest=ical`):** No Google login required — extract event details and automatically download a standards-compliant `.ics` file for Apple Calendar, Google Calendar, Outlook, or any calendar app.
+* **URL, Picture & Free-Text Input:** Paste an event URL, upload a flyer/poster/screenshot (JPG, PNG, HEIC/HEIF, WEBP, GIF), or type free text.
+* **Automatic Device Timezone:** Detects your browser's local IANA timezone (`st.context.timezone`) to resolve relative dates like *"Tomorrow at 18:30"* accurately.
+* **Android PWA & Web Share Target:** Installable as a Progressive Web App on Android (Chrome / Samsung Internet / Edge) and Desktop Chrome. Share URLs or text directly from Chrome, WhatsApp, Gmail, or Meetup into **EventSnap** via the system Share Sheet.
+* **Stateless & Private:** Uses least-privilege Google Calendar scopes (`calendar.app.created` + `calendar.calendarlist.readonly`) and stores no database of user events or images.
 
 ---
 
 ## 🛠️ Local Setup & Configuration
 
-Follow these steps to run the application locally:
-
 ### 1. Prerequisites
-Ensure you have **Python 3.9+** installed.
+Ensure you have **Python 3.10+** installed.
 
 ### 2. Clone and Install Dependencies
 ```bash
-# Clone the repository
 git clone https://github.com/your-username/EventSnap.git
 cd EventSnap
 
-# Create a virtual environment
 python -m venv venv
-source venv/bin/activate  # On Windows use: venv\Scripts\activate
+source venv/bin/activate  # On Windows: venv\Scripts\activate
 
-# Install dependencies
 pip install -r requirements.txt
 ```
 
 ### 3. Configure Google OAuth Credentials
 1. Go to the [Google Cloud Console API & Services](https://console.cloud.google.com/).
-2. Create a new project.
-3. Configure the **OAuth Consent Screen** (User Type: External, Publishing Status: Testing).
-   * Request scope: `.../auth/calendar.app.created` (minimum scope to write app-owned events).
-4. Go to **Credentials**, click **Create Credentials** -> **OAuth Client ID**.
-   * Application type: Web application.
-   * Authorized redirect URIs: Add `http://localhost:8501` (and your deployed Streamlit URL when hosting in production).
+2. Create a new project and enable the **Google Calendar API**.
+3. Configure the **OAuth Consent Screen** with scopes `.../auth/calendar.app.created` and `.../auth/calendar.calendarlist.readonly`.
+4. Create an **OAuth Client ID** (Web application) and add `http://localhost:8501` (and your production URL) under **Authorized redirect URIs**.
 
 ### 4. Create Streamlit Secrets
-Create a file named `.streamlit/secrets.toml` in the project root:
+Create `.streamlit/secrets.toml` in the project root:
 
 ```toml
 ANTHROPIC_API_KEY = "your-anthropic-api-key"
@@ -63,16 +55,16 @@ redirect_uri = "http://localhost:8501"
 ```
 
 > [!WARNING]
-> Never commit `.streamlit/secrets.toml` to GitHub! It is ignored by default in the project's `.gitignore` file.
+> Never commit `.streamlit/secrets.toml` to GitHub! It is ignored by default in `.gitignore`.
 
-### 5. Run the Application Locally
+### 5. Run Locally
 ```bash
 # Optional: install PWA manifest & service worker into your local venv's Streamlit static root
 python pwa_setup.py
 
 streamlit run app.py
 ```
-Open `http://localhost:8501` in your browser. To access the Apartment Hunting mode directly, navigate to `http://localhost:8501/?mode=apartment`.
+Open `http://localhost:8501` in your browser (or `http://localhost:8501/?guest=ical` for Guest `.iCAL` mode).
 
 ---
 
@@ -80,10 +72,7 @@ Open `http://localhost:8501` in your browser. To access the Apartment Hunting mo
 
 Running on **Google Cloud Run** (`europe-west6` Zürich) eliminates Streamlit Community Cloud hibernation screens, enables root-level PWA `share_target` support, and scales to zero within Google Cloud's free tier.
 
-### 1. Deploy from Source
-From the `EventSnap` directory (with the [Google Cloud SDK](https://cloud.google.com/sdk) installed and authenticated):
-
-Store sensitive keys (`ANTHROPIC_API_KEY`, `GOOGLE_OAUTH_CLIENT_SECRET`, `APP_SECRET_KEY`) in Google Cloud Secret Manager and reference them via `--set-secrets` rather than passing them in plaintext `--set-env-vars`:
+Store sensitive keys (`ANTHROPIC_API_KEY`, `GOOGLE_OAUTH_CLIENT_SECRET`, `APP_SECRET_KEY`) in Google Cloud Secret Manager and reference them via `--set-secrets`:
 
 ```powershell
 gcloud run deploy eventsnap `
@@ -100,24 +89,14 @@ gcloud run deploy eventsnap `
   --set-secrets "ANTHROPIC_API_KEY=anthropic-api-key:latest,GOOGLE_OAUTH_CLIENT_SECRET=google-oauth-client-secret:latest,APP_SECRET_KEY=eventsnap-app-secret-key:latest"
 ```
 
-*(Tip: On the first deploy, set a placeholder for `GOOGLE_OAUTH_REDIRECT_URI`, copy the generated `https://eventsnap-xxxx.europe-west6.run.app` URL from the output, add that URL under **Authorized redirect URIs** and **Authorized JavaScript origins** in Google Cloud Console -> Credentials, and update the env var with `gcloud run services update eventsnap --region europe-west6 --update-env-vars GOOGLE_OAUTH_REDIRECT_URI=https://eventsnap-xxxx.europe-west6.run.app`.)*
-
-### 2. Install as a Web Share Target on Mobile
-* **Android (Chrome / Edge / Samsung Internet):**
-  1. Open your deployed `https://...run.app` URL in Chrome and log in with Google once (sets the 8h encrypted cookie).
-  2. Tap the browser menu (**⋮**) -> **Add to Home screen / Install app**.
-  3. **EventSnap** now appears natively in the Android **Share** menu across all apps (Chrome, Flatfox, Homegate, WhatsApp, Gmail). Long-pressing the home-screen icon also exposes quick shortcuts for **Event** and **Viewing** modes.
-* **iOS (Safari):**
-  * Because Apple WebKit does not support PWA `share_target`, create a 2-step **Apple Shortcut** (*Receive Any input from Share Sheet* -> *URL Encode* -> *Open URLs* `https://YOUR_CLOUD_RUN_URL/?text=[Encoded Input]`).
-
 ---
 
 ## 🔒 Security Measures & Known Limitations
 
-* **OAuth Login CSRF Defense (HMAC State + PKCE):** Uses a dedicated `APP_SECRET_KEY` with HKDF-SHA256 domain separation to derive isolated keys for OAuth `state` signing, encrypted session cookies (`google_tokens`, 8h server-side + browser TTL), temporary share cookies (`pending_share`, 10m TTL), and PKCE verifiers (`oauth_pkce`, 15m TTL) binding OAuth callbacks to the initiating browser.
-* **Redirect-Safe SSRF Filtering:** Validates every redirect hop (up to 5 hops) against globally routable public IPs on HTTP(S) ports (blocking loopback, private, link-local, CGNAT `100.64.0.0/10`, multicast, and IPv4-mapped IPv6 addresses) and caps response bodies at 2 MB with a 15-second total timeout. *Accepted risk:* DNS rebinding between DNS validation and socket connect is documented as a known limitation for this project.
-* **API Abuse & Upload Controls:** Limits text inputs to 5,000 characters, images to 10 MB / 65 megapixels (validated by Pillow with no raw-byte fallback), scrapes at most 3 URLs per request, caps extracted events at 10 per submission, and enforces a 5-second cooldown and 30-capture daily limit per Google account (in-memory per server instance). Set a hard monthly spend cap in the Anthropic Console as an additional safeguard.
-* **Security Headers (Platform Limitation):** HTTP security headers (`Content-Security-Policy`, `Strict-Transport-Security`, `X-Frame-Options`) cannot be configured on Streamlit Community Cloud. If strict response headers are required, self-host the included `Dockerfile` behind a reverse proxy or Cloud Load Balancer that injects those headers.
+* **OAuth Login CSRF Defense (HMAC State + PKCE):** Uses a dedicated `APP_SECRET_KEY` with HKDF-SHA256 domain separation to derive isolated keys for OAuth `state` signing, session cookies, and PKCE S256 verification (server-side single-use store with cookie fallback).
+* **Redirect-Safe SSRF Filtering:** Validates every redirect hop (up to 5 hops) against globally routable public IPs on HTTP(S) ports (blocking loopback, private, link-local, CGNAT `100.64.0.0/10`, multicast, and IPv4-mapped IPv6 addresses) and caps response bodies at 2 MB with a 15-second total timeout. *Accepted risk:* DNS rebinding between DNS validation and socket connect is a known limitation.
+* **iCalendar Injection Defense:** Escapes all RFC 5545 text fields, folds lines to 75 octets, and strips CR/LF characters while enforcing `http(s)://` validation on `URL:` fields.
+* **API Abuse & Upload Controls:** Limits text inputs to 5,000 characters, images to 10 MB / 65 megapixels (validated by Pillow and re-encoded to clean JPEG), scrapes at most 3 URLs per request, caps extracted events at 10 per submission, enforces a 3-second cooldown, 30 captures/day for signed-in accounts, and 3 extractions/10 minutes per guest device with a global hard cap of 120 guest extractions/hour (using rightmost proxy IP parsing). Set a hard monthly spend cap in the Anthropic Console as an additional safeguard.
 
 ---
 

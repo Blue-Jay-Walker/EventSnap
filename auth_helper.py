@@ -50,7 +50,7 @@ _VALID_COOKIE_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
 
 def _normalize_mode(mode: str) -> str:
-    return "apartment" if mode == "apartment" else "event"
+    return "event"
 
 
 def _derive_key(purpose: bytes) -> bytes:
@@ -132,7 +132,7 @@ def _save_pkce_verifier(nonce: str, verifier: str) -> None:
         expired = [k for k, (_, exp) in entries.items() if exp <= now]
         for k in expired:
             del entries[k]
-        if len(entries) >= 500:
+        if len(entries) >= 2000:
             oldest_key = min(entries, key=lambda k: entries[k][1])
             del entries[oldest_key]
         entries[nonce] = (verifier, now + PKCE_COOKIE_MAX_AGE)
@@ -227,7 +227,7 @@ def verify_secure_state(state: str) -> tuple[bool, str]:
             elif part.startswith("time_"):
                 timestamp = int(part.split("_", 1)[1])
 
-        if mode not in ("event", "apartment") or timestamp <= 0:
+        if mode != "event" or timestamp <= 0:
             return False, "event"
 
         now = time.time()
@@ -246,7 +246,11 @@ def get_login_url(mode: str = "event") -> str:
     client_id = oauth_cfg["client_id"]
     redirect_uri = oauth_cfg["redirect_uri"]
 
-    state = generate_secure_state(safe_mode)
+    # Reuse state and PKCE verifier within the same pre-login session to avoid churning the PKCE store on reruns
+    state = st.session_state.get("oauth_state")
+    if not state or not verify_secure_state(state)[0]:
+        state = generate_secure_state(safe_mode)
+        st.session_state["oauth_state"] = state
     state_nonce = state.split("__", 1)[0]
 
     # Reuse verifier within the same pre-login session so reruns stay consistent with the cookie
@@ -341,6 +345,7 @@ def exchange_code(
 
     st.session_state["google_tokens"] = tokens
     st.session_state.pop("oauth_pkce_verifier", None)
+    st.session_state.pop("oauth_state", None)
     return creds, mode
 
 

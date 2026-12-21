@@ -37,14 +37,19 @@ from calendar_api import (
 from ical_helper import generate_ics, build_ics_filename
 
 logger = logging.getLogger(__name__)
+if not logging.getLogger().handlers:
+    logging.basicConfig(level=logging.INFO)
+logger.setLevel(logging.INFO)
 
 # --- Configuration ---
-APP_VERSION = "8.1"
+APP_VERSION = "8.2"
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
-RATE_LIMIT_COOLDOWN_SECONDS = 5
+RATE_LIMIT_COOLDOWN_SECONDS = 3
 RATE_LIMIT_DAILY_MAX = 30
 GUEST_RATE_LIMIT_MAX_REQUESTS = 3
 GUEST_RATE_LIMIT_WINDOW_SECONDS = 10 * 60  # 10 minutes
+GUEST_GLOBAL_HOURLY_MAX = 120
+GUEST_GLOBAL_WINDOW_SECONDS = 60 * 60  # 1 hour
 
 app_mode = "event"
 APP_NAME = "EventSnap"
@@ -161,7 +166,7 @@ if st.query_params.get("page") == "tos":
     st.markdown("- **Scraping Limits:** A maximum of **3 event URLs** will be processed per capture submission.")
     st.markdown(f"- **Rate Limiting:** A minimum cooldown period of **{RATE_LIMIT_COOLDOWN_SECONDS} seconds** is enforced between consecutive capture submissions.")
     st.markdown(f"- **Daily Account Limit:** Signed-in accounts are limited to **{RATE_LIMIT_DAILY_MAX} capture requests per day** (UTC, tracked in-memory per server instance).")
-    st.markdown(f"- **Guest (`.iCAL`) Limit:** Unauthenticated devices are limited to **{GUEST_RATE_LIMIT_MAX_REQUESTS} extractions per 10 minutes**.")
+    st.markdown(f"- **Guest (`.iCAL`) Limit:** Unauthenticated devices are limited to **{GUEST_RATE_LIMIT_MAX_REQUESTS} extractions per 10 minutes** (subject to a global service cap of **{GUEST_GLOBAL_HOURLY_MAX} guest extractions per hour**).")
 
     st.subheader("2. No Automated Requests")
     st.write("Automated scripts, bots, or scrape attempts designed to query the application's extraction endpoints directly are strictly prohibited.")
@@ -405,41 +410,79 @@ st.markdown("""
 # --- Process-Wide Per-Account & Guest Device Rate Limit Store ---
 @st.cache_resource
 def _get_rate_limit_store():
-    return {"lock": threading.Lock(), "usage": {}, "guest_windows": {}}
+    return {
+        "lock": threading.Lock(),
+        "usage": {},
+        "guest_windows": {},
+        "guest_global_window": [],
+        "guest_monthly": {
+            "month": datetime.now(timezone.utc).strftime("%Y-%m"),
+            "unique_devices": set(),
+            "total_extractions": 0,
+        },
+    }
 
 
-def _resolve_guest_device_keys(cookies_obj) -> list[str]:
-    """Return one or more hashed identifiers (device cookie + client IP if present) for guest rate limiting."""
-    keys = []
-    raw_dev_cookie = cookies_obj.get("eventsnap_device_id") if cookies_obj else None
-    device_id = get_or_issue_guest_device_id(raw_dev_cookie)
-    keys.append(f"guest_dev:{hash_user_identifier(device_id)}")
-
+def _get_client_ip() -> str:
+    """Extract the rightmost (proxy-appended) client IP to prevent X-Forwarded-For spoofing."""
     try:
         headers = getattr(st, "context", None) and getattr(st.context, "headers", None)
-        if headers:
-            xff = headers.get("X-Forwarded-For") or headers.get("x-forwarded-for") or ""
-            x_real = headers.get("X-Real-Ip") or headers.get("x-real-ip") or ""
-            client_ip = (xff.split(",")[0].strip() if xff else "") or x_real.strip()
-            if client_ip:
-                keys.append(f"guest_ip:{hash_user_identifier(client_ip)}")
+        if not headers:
+            return ""
+        xff = headers.get("X-Forwarded-For") or headers.get("x-forwarded-for") or ""
+        if xff:
+            parts = [p.strip() for p in xff.split(",") if p.strip()]
+            if parts:
+                return parts[-1]
+        x_real = headers.get("X-Real-Ip") or headers.get("x-real-ip") or ""
+        return x_real.strip()
     except Exception:
-        pass
-    return keys
+        return ""
 
 
-def _check_and_record_guest_rate_limit(guest_keys: list[str]):
-    """Enforce sliding-window limit (max 3 extractions per 10 minutes per device) for unauthenticated users."""
+def _resolve_guest_device_keys(cookies_obj) -> tuple[str, list[str]]:
+    """Return (device_hash, list_of_rate_keys) for guest rate limiting and monthly unique-guest logging."""
+    raw_dev_cookie = cookies_obj.get("eventsnap_device_id") if cookies_obj else None
+    device_id = get_or_issue_guest_device_id(raw_dev_cookie)
+    dev_hash = hash_user_identifier(device_id)
+    keys = [f"guest_dev:{dev_hash}"]
+
+    client_ip = _get_client_ip()
+    if client_ip:
+        keys.append(f"guest_ip:{hash_user_identifier(client_ip)}")
+    return dev_hash, keys
+
+
+def _check_and_record_guest_rate_limit(dev_hash: str, guest_keys: list[str]):
+    """Atomically enforce global 120/hour guest hard cap + per-device 3-per-10-min limit, and log monthly guest metrics."""
     store = _get_rate_limit_store()
     now = time.monotonic()
-    cutoff = now - GUEST_RATE_LIMIT_WINDOW_SECONDS
+    device_cutoff = now - GUEST_RATE_LIMIT_WINDOW_SECONDS
+    global_cutoff = now - GUEST_GLOBAL_WINDOW_SECONDS
+    current_month = datetime.now(timezone.utc).strftime("%Y-%m")
 
     with store["lock"]:
+        # 1. Prune global hourly guest window
+        global_window = [t for t in store.setdefault("guest_global_window", []) if t > global_cutoff]
+        store["guest_global_window"] = global_window
+
+        if len(global_window) >= GUEST_GLOBAL_HOURLY_MAX:
+            logger.warning(
+                "[GUEST_METRICS] Global hourly guest cap reached (%d/%d) for month=%s",
+                len(global_window),
+                GUEST_GLOBAL_HOURLY_MAX,
+                current_month,
+            )
+            return (
+                f"🚫 Guest service is temporarily at capacity ({GUEST_GLOBAL_HOURLY_MAX} guest extractions/hour). "
+                "Please try again shortly or click **Google Login** above."
+            )
+
+        # 2. Prune per-device 10-minute windows
         windows = store.setdefault("guest_windows", {})
-        # Prune expired timestamps globally to keep memory bounded
         empty_keys = []
         for k, ts_list in windows.items():
-            fresh = [t for t in ts_list if t > cutoff]
+            fresh = [t for t in ts_list if t > device_cutoff]
             if fresh:
                 windows[k] = fresh
             else:
@@ -447,7 +490,6 @@ def _check_and_record_guest_rate_limit(guest_keys: list[str]):
         for k in empty_keys:
             del windows[k]
 
-        # Reject if any identifier for this device has already hit the 3-per-10-min cap
         for k in guest_keys:
             recent = windows.get(k, [])
             if len(recent) >= GUEST_RATE_LIMIT_MAX_REQUESTS:
@@ -456,17 +498,40 @@ def _check_and_record_guest_rate_limit(guest_keys: list[str]):
                 wait_str = f"{mins}m {secs}s" if mins else f"{secs}s"
                 return (
                     f"🕒 Guest limit reached (maximum {GUEST_RATE_LIMIT_MAX_REQUESTS} extractions per 10 minutes "
-                    f"without logging in). Please wait **{wait_str}**, or click **Switch to Google Login** above."
+                    f"without logging in). Please wait **{wait_str}**, or click **Google Login** above."
                 )
 
-        # Record timestamp BEFORE calling Anthropic so failed/abusive requests still count
+        # 3. Record usage BEFORE calling Anthropic so failed/abusive requests still count
+        global_window.append(now)
         for k in guest_keys:
             windows.setdefault(k, []).append(now)
+
+        # 4. Update monthly guest counter (automatically resets on the 1st of every UTC month)
+        monthly = store.setdefault(
+            "guest_monthly",
+            {"month": current_month, "unique_devices": set(), "total_extractions": 0},
+        )
+        if monthly["month"] != current_month:
+            monthly["month"] = current_month
+            monthly["unique_devices"] = set()
+            monthly["total_extractions"] = 0
+
+        monthly["unique_devices"].add(dev_hash)
+        monthly["total_extractions"] += 1
+
+        logger.info(
+            "[GUEST_METRICS] month=%s unique_guests=%d total_guest_extractions=%d hourly_guest_extractions=%d/%d",
+            current_month,
+            len(monthly["unique_devices"]),
+            monthly["total_extractions"],
+            len(global_window),
+            GUEST_GLOBAL_HOURLY_MAX,
+        )
         return None
 
 
 def _resolve_user_rate_key(credentials) -> str:
-    """Return a keyed hash for per-account (or guest IP/session) rate limiting."""
+    """Return a keyed hash for per-account (or guest IP/session) cooldown and daily rate limiting."""
     cached = st.session_state.get("user_id_hash")
     if cached:
         return cached
@@ -481,18 +546,11 @@ def _resolve_user_rate_key(credentials) -> str:
         except Exception as e:
             logger.warning(f"Could not derive per-account rate-limit key: {e}")
     else:
-        # Guest .iCAL mode: derive a keyed hash from client IP header if available
-        try:
-            headers = getattr(st, "context", None) and getattr(st.context, "headers", None)
-            if headers:
-                xff = headers.get("X-Forwarded-For") or headers.get("x-forwarded-for") or ""
-                client_ip = xff.split(",")[0].strip() if xff else ""
-                if client_ip:
-                    hashed = f"guest:{hash_user_identifier(client_ip)}"
-                    st.session_state["user_id_hash"] = hashed
-                    return hashed
-        except Exception:
-            pass
+        client_ip = _get_client_ip()
+        if client_ip:
+            hashed = f"guest:{hash_user_identifier(client_ip)}"
+            st.session_state["user_id_hash"] = hashed
+            return hashed
     fallback = f"session:{secrets.token_hex(16)}"
     st.session_state["user_id_hash"] = fallback
     return fallback
@@ -965,19 +1023,19 @@ if submitted:
     elif image_error:
         st.error(f"❌ Cannot extract: {image_error}")
     else:
-        # Rate limiting (checked and recorded before calling Anthropic)
-        if is_ical_guest:
-            guest_keys = _resolve_guest_device_keys(cookies)
-            guest_limit_error = _check_and_record_guest_rate_limit(guest_keys)
-            if guest_limit_error:
-                st.error(guest_limit_error)
-                st.stop()
-
+        # Rate limiting (checked in order: 3s cooldown first, then guest 120/hr + 3/10min limits)
         user_rate_key = _resolve_user_rate_key(st.session_state["credentials"])
         rate_limit_error = _check_and_record_rate_limit(user_rate_key)
         if rate_limit_error:
             st.error(rate_limit_error)
             st.stop()
+
+        if is_ical_guest:
+            dev_hash, guest_keys = _resolve_guest_device_keys(cookies)
+            guest_limit_error = _check_and_record_guest_rate_limit(dev_hash, guest_keys)
+            if guest_limit_error:
+                st.error(guest_limit_error)
+                st.stop()
 
         st.session_state.pop("last_ical_file", None)
         images_payload = (

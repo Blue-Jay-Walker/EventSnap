@@ -68,6 +68,17 @@ def _build_description(event_details) -> str:
     return description_text
 
 
+def _sanitize_ics_url(raw_url: str) -> str:
+    """Prevent RFC 5545 CR/LF header injection in URL fields and require http(s) scheme."""
+    if not raw_url or not isinstance(raw_url, str):
+        return ""
+    cleaned = raw_url.replace("\r", "").replace("\n", "").strip()
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return ""
+    return cleaned
+
+
 def _format_utc(dt_local: datetime, local_tz: ZoneInfo) -> str:
     """Convert device-local naive datetime to UTC RFC 5545 format."""
     aware = dt_local.replace(tzinfo=local_tz).astimezone(timezone.utc)
@@ -141,8 +152,9 @@ def generate_ics(events_list: list, user_timezone: str = DEFAULT_TZ_NAME) -> byt
         if details.location:
             lines.append(f"LOCATION:{_escape_ics_text(details.location)}")
 
-        if details.source_url:
-            lines.append(f"URL:{details.source_url}")
+        safe_url = _sanitize_ics_url(details.source_url)
+        if safe_url:
+            lines.append(f"URL:{safe_url}")
 
         lines.append("STATUS:TENTATIVE")
         lines.append("END:VEVENT")
