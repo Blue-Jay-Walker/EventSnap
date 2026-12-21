@@ -1,13 +1,14 @@
-streamlit
+streamlit>=1.40.0
 google-api-python-client
 google-auth-httplib2
 google-auth-oauthlib
 cryptography
-anthropic
+anthropic>=2.0.0
 beautifulsoup4
 requests
 pydantic
 Pillow
+pillow-heif
 python-dateutil
 ragas
 pandas

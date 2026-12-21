@@ -22,7 +22,7 @@ from auth_helper import (
     hash_user_identifier,
 )
 from config_secrets import get_google_oauth_config
-from extractor import ImageValidationError, extract_event_result, inspect_image
+from extractor import ImageValidationError, extract_event_result, inspect_image, make_preview_image
 from calendar_api import (
     get_calendar_service,
     get_primary_calendar_id,
@@ -33,7 +33,7 @@ from calendar_api import (
 logger = logging.getLogger(__name__)
 
 # --- Mode Resolution & Configuration ---
-APP_VERSION = "6.9"
+APP_VERSION = "7.0"
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 RATE_LIMIT_COOLDOWN_SECONDS = 5
 RATE_LIMIT_DAILY_MAX = 30
@@ -578,7 +578,7 @@ event_input = st.text_area(
 # Native full-width uploader so Streamlit's live upload progress bar, filename, and errors are always visible
 uploaded_image = st.file_uploader(
     image_label,
-    type=["png", "jpg", "jpeg", "webp", "gif"],
+    type=["png", "jpg", "jpeg", "webp", "gif", "heic", "heif"],
     key=f"event_image_{st.session_state['uploader_key']}",
 )
 
@@ -604,7 +604,7 @@ if uploaded_image is not None:
             f"✅ Upload complete — ready to capture: `{safe_filename}` "
             f"({size_str} · {image_meta[0]}×{image_meta[1]} px)"
         )
-        st.image(uploaded_image, width=280)
+        st.image(make_preview_image(uploaded_image.getvalue()), width=280)
 
 has_text = bool(event_input.strip())
 has_valid_image = (uploaded_image is not None) and (image_error is None)

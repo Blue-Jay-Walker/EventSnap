@@ -12,6 +12,11 @@ import time
 from datetime import datetime, timedelta
 import logging
 from PIL import Image, ImageOps
+try:
+    import pillow_heif
+    pillow_heif.register_heif_opener()
+except ImportError:
+    pass
 from config_secrets import get_anthropic_api_key, get_anthropic_workspace_id
 
 logger = logging.getLogger(__name__)
@@ -247,8 +252,8 @@ class ExtractionResult(BaseModel):
 
 
 MAX_IMAGE_EDGE = 1280
-# Include MPO (multi-picture JPEG used by iPhone/Android cameras), BMP, and TIFF since Pillow re-encodes to clean JPEG
-SUPPORTED_IMAGE_FORMATS = {"JPEG", "MPO", "PNG", "WEBP", "GIF", "BMP", "TIFF"}
+# Include HEIF/HEIC (iPhone/Android), MPO (multi-picture JPEG), BMP, and TIFF since Pillow re-encodes to clean JPEG
+SUPPORTED_IMAGE_FORMATS = {"JPEG", "MPO", "PNG", "WEBP", "GIF", "BMP", "TIFF", "HEIF", "HEIC"}
 
 
 class ImageValidationError(ValueError):
@@ -261,7 +266,7 @@ def inspect_image(image_bytes: bytes) -> tuple[int, int, str]:
         with Image.open(io.BytesIO(image_bytes)) as img:
             fmt = img.format
             if fmt not in SUPPORTED_IMAGE_FORMATS:
-                raise ImageValidationError(f"Unsupported image format ({fmt or 'unknown'}). Please upload a JPG, PNG, WEBP, or GIF image.")
+                raise ImageValidationError(f"Unsupported image format ({fmt or 'unknown'}). Please upload a JPG, PNG, HEIC, WEBP, or GIF image.")
             img = ImageOps.exif_transpose(img)
             w, h = img.size
             if w <= 0 or h <= 0:
@@ -274,7 +279,25 @@ def inspect_image(image_bytes: bytes) -> tuple[int, int, str]:
         raise
     except Exception as e:
         logger.warning(f"Image inspection failed: {e}")
-        raise ImageValidationError("Unsupported or unreadable image file. Please select a valid JPG, PNG, WEBP, or GIF picture.")
+        raise ImageValidationError("Unsupported or unreadable image file. Please select a valid JPG, PNG, HEIC, WEBP, or GIF picture.")
+
+
+def make_preview_image(image_bytes: bytes, max_edge: int = 600) -> bytes:
+    """Convert any validated image (including HEIC/HEIF) to an EXIF-oriented JPEG thumbnail for browser preview."""
+    with Image.open(io.BytesIO(image_bytes)) as img:
+        img = ImageOps.exif_transpose(img)
+        if max(img.size) > max_edge:
+            img.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+        if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+            rgba = img.convert("RGBA")
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.split()[-1])
+            img = bg
+        elif img.mode != "RGB":
+            img = img.convert("RGB")
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=82, optimize=True)
+        return buf.getvalue()
 
 
 def prepare_image_for_llm(image_bytes: bytes, media_type: Optional[str] = None) -> tuple[str, str]:
@@ -286,7 +309,7 @@ def prepare_image_for_llm(image_bytes: bytes, media_type: Optional[str] = None) 
     try:
         with Image.open(io.BytesIO(image_bytes)) as img:
             if img.format not in SUPPORTED_IMAGE_FORMATS:
-                raise ImageValidationError(f"Unsupported image format ({img.format or 'unknown'}). Please upload a JPG, PNG, WEBP, or GIF image.")
+                raise ImageValidationError(f"Unsupported image format ({img.format or 'unknown'}). Please upload a JPG, PNG, HEIC, WEBP, or GIF image.")
             img = ImageOps.exif_transpose(img)
             if max(img.size) > MAX_IMAGE_EDGE:
                 img.thumbnail((MAX_IMAGE_EDGE, MAX_IMAGE_EDGE), Image.Resampling.LANCZOS)

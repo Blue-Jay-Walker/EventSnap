@@ -8,4 +8,5 @@ beautifulsoup4
 requests
 pydantic
 Pillow
+pillow-heif
 python-dateutil
