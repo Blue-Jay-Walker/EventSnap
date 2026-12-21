@@ -33,7 +33,7 @@ from calendar_api import (
 logger = logging.getLogger(__name__)
 
 # --- Mode Resolution & Configuration ---
-APP_VERSION = "6.8"
+APP_VERSION = "6.9"
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 RATE_LIMIT_COOLDOWN_SECONDS = 5
 RATE_LIMIT_DAILY_MAX = 30
@@ -196,6 +196,13 @@ st.markdown("""
         background-color: #4CAF50;
         color: white;
     }
+    .stButton>button:disabled {
+        background-color: #BDBDBD !important;
+        color: #F5F5F5 !important;
+        border-color: #BDBDBD !important;
+        cursor: not-allowed !important;
+        opacity: 0.8;
+    }
     /* Style Clear button red */
     div.st-key-clearbtn button {
         background-color: #d32f2f !important;
@@ -220,52 +227,6 @@ st.markdown("""
     }
     div.st-key-logoutbtn button:hover {
         background-color: #e65100 !important;
-    }
-    /* Style image picker as a compact button with an image icon */
-    div.st-key-img_picker_wrap [data-testid="stFileUploader"] {
-        width: 100%;
-    }
-    div.st-key-img_picker_wrap [data-testid="stFileUploaderDropzone"] {
-        padding: 0 !important;
-        background: transparent !important;
-        border: none !important;
-        min-height: 0 !important;
-        display: flex !important;
-        align-items: center !important;
-        justify-content: center !important;
-    }
-    div.st-key-img_picker_wrap [data-testid="stFileUploaderDropzoneInstructions"],
-    div.st-key-img_picker_wrap [data-testid="stFileUploaderFile"]:not(:has([data-testid="stFileUploaderFileErrorMessage"])),
-    div.st-key-img_picker_wrap ul:not(:has([data-testid="stFileUploaderFileErrorMessage"])),
-    div.st-key-img_picker_wrap small {
-        display: none !important;
-    }
-    div.st-key-img_picker_wrap [data-testid="stFileUploaderDropzone"] > span,
-    div.st-key-img_picker_wrap [data-testid="stFileUploaderDropzone"] > div {
-        width: 100% !important;
-    }
-    div.st-key-img_picker_wrap [data-testid="stFileUploaderDropzone"] button {
-        width: 100% !important;
-        height: 50px !important;
-        border-radius: 8px !important;
-        background-color: #1976D2 !important;
-        border: 1px solid #1976D2 !important;
-        color: transparent !important;
-        font-size: 0 !important;
-        padding: 0 !important;
-        margin: 0 !important;
-        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='3' width='18' height='18' rx='2' ry='2'/%3E%3Ccircle cx='8.5' cy='8.5' r='1.5'/%3E%3Cpolyline points='21 15 16 10 5 21'/%3E%3C/svg%3E") !important;
-        background-repeat: no-repeat !important;
-        background-position: center !important;
-        background-size: 24px 24px !important;
-        cursor: pointer !important;
-    }
-    div.st-key-img_picker_wrap [data-testid="stFileUploaderDropzone"] button * {
-        display: none !important;
-    }
-    div.st-key-img_picker_wrap [data-testid="stFileUploaderDropzone"] button:hover {
-        background-color: #1565C0 !important;
-        border-color: #1565C0 !important;
     }
     .stTextInput>div>div>input {
         border-radius: 8px;
@@ -614,20 +575,12 @@ event_input = st.text_area(
     max_chars=5000,
 )
 
-# Align Clear + Image Picker on the left, Capture on the right
-col_btn1, col_img, col_space, col_btn2 = st.columns([2, 1.3, 4.2, 2.5])
-with col_btn1:
-    clear_btn = st.button("Clear", on_click=clear_event_text, use_container_width=True, key="clearbtn")
-with col_img:
-    with st.container(key="img_picker_wrap"):
-        uploaded_image = st.file_uploader(
-            image_label,
-            type=["png", "jpg", "jpeg", "webp", "gif"],
-            key=f"event_image_{st.session_state['uploader_key']}",
-            label_visibility="collapsed",
-        )
-with col_btn2:
-    submitted = st.button(button_label, use_container_width=True)
+# Native full-width uploader so Streamlit's live upload progress bar, filename, and errors are always visible
+uploaded_image = st.file_uploader(
+    image_label,
+    type=["png", "jpg", "jpeg", "webp", "gif"],
+    key=f"event_image_{st.session_state['uploader_key']}",
+)
 
 image_error = None
 image_meta = None
@@ -648,12 +601,29 @@ if uploaded_image is not None:
         size_str = f"{size_kb / 1024:.1f} MB" if size_kb >= 1024 else f"{size_kb:.0f} KB"
         safe_filename = uploaded_image.name.replace("`", "")
         st.success(
-            f"📷 Picture uploaded and ready for extraction: `{safe_filename}` "
+            f"✅ Upload complete — ready to capture: `{safe_filename}` "
             f"({size_str} · {image_meta[0]}×{image_meta[1]} px)"
         )
         st.image(uploaded_image, width=280)
-        if not event_input.strip():
-            st.caption("Tip: You can leave the text box empty and tap Capture directly.")
+
+has_text = bool(event_input.strip())
+has_valid_image = (uploaded_image is not None) and (image_error is None)
+can_capture = (has_text or has_valid_image) and (image_error is None)
+
+if not can_capture and image_error is None:
+    st.caption("ℹ️ Enter text/URL above or finish uploading a picture to enable Capture.")
+
+# Align Clear on the left, Capture on the right (Capture stays disabled until text or a valid upload is ready)
+col_btn1, col_space, col_btn2 = st.columns([2, 5.5, 2.5])
+with col_btn1:
+    clear_btn = st.button("Clear", on_click=clear_event_text, use_container_width=True, key="clearbtn")
+with col_btn2:
+    submitted = st.button(
+        button_label,
+        use_container_width=True,
+        disabled=not can_capture,
+        help="Enter text/URL or finish uploading a valid picture first." if not can_capture else None,
+    )
 
 if submitted:
     input_error = (
