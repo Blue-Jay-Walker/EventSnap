@@ -22,7 +22,7 @@ def get_primary_calendar_id(service) -> Optional[str]:
         logger.warning(f"Could not resolve primary calendar ID: {e}")
         return None
 
-def get_or_create_calendar(service, calendar_summary=CALENDAR_SUMMARY):
+def get_or_create_calendar(service, calendar_summary=CALENDAR_SUMMARY, user_timezone: str = "Europe/Zurich"):
     """Finds the calendar by summary, creates it if not found, and returns its ID."""
     page_token = None
     while True:
@@ -37,12 +37,12 @@ def get_or_create_calendar(service, calendar_summary=CALENDAR_SUMMARY):
     # If we get here, the calendar doesn't exist. Create it.
     calendar = {
         'summary': calendar_summary,
-        'timeZone': 'Europe/Zurich'
+        'timeZone': user_timezone or 'Europe/Zurich'
     }
     created_calendar = service.calendars().insert(body=calendar).execute()
     return created_calendar['id']
 
-def add_event_to_calendar(service, calendar_id: str, event_details):
+def add_event_to_calendar(service, calendar_id: str, event_details, user_timezone: str = "Europe/Zurich"):
     """Adds the extracted event to the specified calendar."""
     import urllib.parse
     
@@ -70,12 +70,18 @@ def add_event_to_calendar(service, calendar_id: str, event_details):
 
     from datetime import timedelta
     from zoneinfo import ZoneInfo
+
+    tz_name = user_timezone or "Europe/Zurich"
+    try:
+        local_tz = ZoneInfo(tz_name)
+    except Exception:
+        tz_name = "Europe/Zurich"
+        local_tz = ZoneInfo(tz_name)
     
-    # Determine start date (default to today if missing)
+    # Determine start date (default to today in device timezone if missing)
     start_date = event_details.start_date
     if not start_date:
-        zurich_tz = ZoneInfo("Europe/Zurich")
-        start_date = datetime.now(zurich_tz).strftime("%Y-%m-%d")
+        start_date = datetime.now(local_tz).strftime("%Y-%m-%d")
         
     start_time = event_details.start_time
     
@@ -110,11 +116,11 @@ def add_event_to_calendar(service, calendar_id: str, event_details):
             
         event_body['start'] = {
             'dateTime': start_dt.strftime("%Y-%m-%dT%H:%M:00"),
-            'timeZone': 'Europe/Zurich'
+            'timeZone': tz_name
         }
         event_body['end'] = {
             'dateTime': end_dt.strftime("%Y-%m-%dT%H:%M:00"),
-            'timeZone': 'Europe/Zurich'
+            'timeZone': tz_name
         }
     else:
         # All-day event

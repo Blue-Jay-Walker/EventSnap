@@ -11,7 +11,7 @@ COPY requirements-prod.txt .
 RUN pip install --no-cache-dir -r requirements-prod.txt
 
 # Copy application source and PWA assets
-COPY app.py auth_helper.py calendar_api.py config_secrets.py extractor.py pwa_setup.py ./
+COPY app.py auth_helper.py calendar_api.py config_secrets.py extractor.py ical_helper.py pwa_setup.py ./
 COPY static ./static
 
 # Generate 192/512 PNG icons and register /manifest.json + /sw.js in Streamlit's root static directory

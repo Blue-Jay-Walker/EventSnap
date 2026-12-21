@@ -1,11 +1,15 @@
 import streamlit as st
+import streamlit.components.v1 as components
+import base64
 import html
+import json
 import logging
 import secrets
 import threading
 import time
 from datetime import datetime, timezone
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 from auth_helper import (
     get_login_url,
     exchange_code,
@@ -29,11 +33,12 @@ from calendar_api import (
     get_or_create_calendar,
     add_event_to_calendar,
 )
+from ical_helper import generate_ics, build_ics_filename
 
 logger = logging.getLogger(__name__)
 
 # --- Mode Resolution & Configuration ---
-APP_VERSION = "7.1"
+APP_VERSION = "7.3"
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 RATE_LIMIT_COOLDOWN_SECONDS = 5
 RATE_LIMIT_DAILY_MAX = 30
@@ -257,22 +262,80 @@ def _get_rate_limit_store():
 
 
 def _resolve_user_rate_key(credentials) -> str:
-    """Return a keyed hash of the user's primary calendar ID (email) for per-account rate limiting."""
+    """Return a keyed hash for per-account (or guest IP/session) rate limiting."""
     cached = st.session_state.get("user_id_hash")
     if cached:
         return cached
-    try:
-        service = get_calendar_service(credentials)
-        primary_id = get_primary_calendar_id(service)
-        if primary_id:
-            hashed = hash_user_identifier(primary_id)
-            st.session_state["user_id_hash"] = hashed
-            return hashed
-    except Exception as e:
-        logger.warning(f"Could not derive per-account rate-limit key: {e}")
+    if credentials is not None:
+        try:
+            service = get_calendar_service(credentials)
+            primary_id = get_primary_calendar_id(service)
+            if primary_id:
+                hashed = hash_user_identifier(primary_id)
+                st.session_state["user_id_hash"] = hashed
+                return hashed
+        except Exception as e:
+            logger.warning(f"Could not derive per-account rate-limit key: {e}")
+    else:
+        # Guest .iCAL mode: derive a keyed hash from client IP header if available
+        try:
+            headers = getattr(st, "context", None) and getattr(st.context, "headers", None)
+            if headers:
+                xff = headers.get("X-Forwarded-For") or headers.get("x-forwarded-for") or ""
+                client_ip = xff.split(",")[0].strip() if xff else ""
+                if client_ip:
+                    hashed = f"guest:{hash_user_identifier(client_ip)}"
+                    st.session_state["user_id_hash"] = hashed
+                    return hashed
+        except Exception:
+            pass
     fallback = f"session:{secrets.token_hex(16)}"
     st.session_state["user_id_hash"] = fallback
     return fallback
+
+
+def _get_device_timezone(default: str = "Europe/Zurich") -> str:
+    """Detect the user's device IANA timezone from the browser via st.context.timezone."""
+    try:
+        raw_tz = getattr(getattr(st, "context", None), "timezone", None)
+        if raw_tz and isinstance(raw_tz, str):
+            ZoneInfo(raw_tz)
+            return raw_tz
+    except Exception:
+        pass
+    return default
+
+
+def _trigger_ics_auto_download(ics_bytes: bytes, filename: str) -> None:
+    """Push the generated .ics file to the browser for automatic download."""
+    b64_data = base64.b64encode(ics_bytes).decode("ascii")
+    js_filename = json.dumps(filename)
+    js_b64 = json.dumps(b64_data)
+    components.html(
+        f"""
+        <script>
+        (function() {{
+            try {{
+                const binary = atob({js_b64});
+                const bytes = new Uint8Array(binary.length);
+                for (let i = 0; i < binary.length; i++) {{
+                    bytes[i] = binary.charCodeAt(i);
+                }}
+                const blob = new Blob([bytes], {{ type: "text/calendar;charset=utf-8" }});
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                a.href = url;
+                a.download = {js_filename};
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                setTimeout(() => URL.revokeObjectURL(url), 5000);
+            }} catch (e) {{}}
+        }})();
+        </script>
+        """,
+        height=0,
+    )
 
 
 def _check_and_record_rate_limit(user_key: str):
@@ -388,7 +451,7 @@ if "code" in query_params and not st.session_state["credentials"]:
 
 is_logged_in = st.session_state["credentials"] is not None
 
-# --- Web Share Target Payload Extraction ---
+# --- Web Share Target & Guest .iCAL Mode Resolution ---
 SHARE_PARAM_KEYS = ("shared_title", "shared_text", "shared_url", "title", "text", "url")
 
 
@@ -397,6 +460,15 @@ def _get_query_str(qp, key: str) -> str:
     if isinstance(val, list):
         val = val[0] if val else ""
     return str(val).strip()
+
+
+if is_logged_in:
+    st.session_state["guest_ical_mode"] = False
+elif _get_query_str(st.query_params, "guest").lower() == "ical":
+    st.session_state["guest_ical_mode"] = True
+
+is_ical_guest = (not is_logged_in) and bool(st.session_state.get("guest_ical_mode", False))
+can_use_app = is_logged_in or is_ical_guest
 
 
 def _extract_shared_payload(qp) -> str:
@@ -417,7 +489,7 @@ def _extract_shared_payload(qp) -> str:
 
 incoming_shared_payload = _extract_shared_payload(st.query_params)
 
-if is_logged_in:
+if can_use_app:
     # Check if there was a shared payload saved right before OAuth login
     pending_cookie_raw = cookies.get("pending_share") if cookies else None
     restored_share = get_pending_share_from_cookie(pending_cookie_raw) if pending_cookie_raw else ""
@@ -481,27 +553,52 @@ def render_info_banner():
     """, unsafe_allow_html=True)
 
 
-if not is_logged_in:
+if not can_use_app:
     render_title()
     if incoming_shared_payload:
         set_pending_share_cookie(incoming_shared_payload)
-        st.info("📲 Shared link/details received! Log in below and your shared item will be pre-filled automatically.")
+        st.info("📲 Shared link/details received! Log in below or choose **get .iCAL** and your shared item will be pre-filled automatically.")
     render_info_banner()
-    st.warning("Please log in to your Google Account to capture events.")
+    st.warning("Log in with your Google Account to save directly to Google Calendar, or continue without logging in to download an `.ics` file.")
 
-    try:
-        login_url = get_login_url(app_mode)
-        st.markdown(f"### [🔗 Log In with Google]({login_url})")
-    except Exception:
-        logger.exception("Could not generate login URL.")
-        st.error("Could not generate login URL. Please try again later.")
+    col_auth, col_ical = st.columns(2)
+    with col_auth:
+        try:
+            login_url = get_login_url(app_mode)
+            st.markdown(f"### [🔗 Log In with Google]({login_url})")
+            st.caption("Saves directly to your dedicated Google Calendar.")
+        except Exception:
+            logger.exception("Could not generate login URL.")
+            st.error("Could not generate login URL. Please try again later.")
+    with col_ical:
+        ical_guest_url = f"?guest=ical&mode={app_mode}" if app_mode == "apartment" else "?guest=ical"
+        st.markdown(
+            f'<h3><a href="{ical_guest_url}" target="_self" style="text-decoration: none;">📅 get .iCAL</a></h3>',
+            unsafe_allow_html=True,
+        )
+        st.caption("No login required. Downloads a standard `.ics` file for any calendar app.")
 
     st.stop()
 
-# --- Top Right Header (Logout Only) ---
-col_space, col_logout = st.columns([9, 2])
-with col_logout:
-    logout_clicked = st.button("Log Out", key="logoutbtn")
+# --- Top Right Header (Logout for Google Auth, or Login option for Guest .iCAL) ---
+if is_logged_in:
+    col_space, col_logout = st.columns([9, 2])
+    with col_logout:
+        logout_clicked = st.button("Log Out", key="logoutbtn")
+else:
+    logout_clicked = False
+    col_guest_info, col_guest_login = st.columns([7, 4])
+    with col_guest_info:
+        st.caption("📅 **Guest `.iCAL` Mode** (not signed in — downloads `.ics` file)")
+    with col_guest_login:
+        try:
+            login_url = get_login_url(app_mode)
+            st.markdown(
+                f'<div style="text-align: right;"><a href="{login_url}" style="font-size: 0.9rem; font-weight: 600; text-decoration: none;">🔗 Switch to Google Login</a></div>',
+                unsafe_allow_html=True,
+            )
+        except Exception:
+            pass
 
 if logout_clicked:
     # Attempt to revoke the Google OAuth token before clearing session
@@ -552,6 +649,7 @@ if "uploader_key" not in st.session_state:
 def clear_event_text():
     st.session_state["event_text"] = ""
     st.session_state["uploader_key"] = st.session_state.get("uploader_key", 0) + 1
+    st.session_state.pop("last_ical_file", None)
 
 
 # Calculate dynamic height based on lines
@@ -565,7 +663,10 @@ image_label = (
     if app_mode == "apartment"
     else "Or select a picture from your gallery / PC (event flyer, poster, screenshot):"
 )
-button_label = "Capture Viewing" if app_mode == "apartment" else "Capture Event"
+if is_ical_guest:
+    button_label = "Get .iCAL"
+else:
+    button_label = "Capture Viewing" if app_mode == "apartment" else "Capture Event"
 
 event_input = st.text_area(
     input_label,
@@ -646,6 +747,7 @@ if submitted:
             st.error(rate_limit_error)
             st.stop()
 
+        st.session_state.pop("last_ical_file", None)
         images_payload = (
             [(uploaded_image.getvalue(), uploaded_image.type)]
             if uploaded_image is not None
@@ -658,13 +760,15 @@ if submitted:
                     st.write(f"📷 Picture `{safe_filename}` validated and attached for AI extraction.")
                 if event_input.strip():
                     st.write("📝 Including text / URL details in extraction request.")
-                st.write("🤖 Sending input and event attributes schema to AI...")
+                user_timezone = _get_device_timezone()
+                st.write(f"🤖 Sending input and event attributes schema to AI (timezone: `{user_timezone}`)...")
 
                 # 1. Extract & validate event info
                 extraction = extract_event_result(
                     event_input,
                     model="claude-haiku-5-5",
                     images=images_payload,
+                    user_timezone=user_timezone,
                 )
 
                 if not extraction.is_valid_event or not extraction.events:
@@ -680,46 +784,71 @@ if submitted:
                     )
                 else:
                     details_list = extraction.events
-                    st.write(f"✅ Validated {len(details_list)} calendar entry(s). Saving to Google Calendar...")
-
-                    # 2. Save each extracted event with smart calendar routing
-                    service = get_calendar_service(st.session_state["credentials"])
-                    calendar_id_cache = {}
-                    added_count = 0
-                    failed_count = 0
-
-                    for idx, details in enumerate(details_list, start=1):
-                        is_apartment_entry = (app_mode == "apartment") or (details.category == "Apartment Viewing")
-                        target_calendar = "Apartment Visits" if is_apartment_entry else "Events to Decide"
-                        entry_type = "Viewing" if is_apartment_entry else "Event"
-
-                        st.subheader(f"{entry_type} #{idx}")
-                        try:
-                            if target_calendar not in calendar_id_cache:
-                                calendar_id_cache[target_calendar] = get_or_create_calendar(service, target_calendar)
-                            calendar_id = calendar_id_cache[target_calendar]
-                            event_link = add_event_to_calendar(service, calendar_id, details)
-                            added_count += 1
-                            st.success(f"🎉 {entry_type} #{idx} added to '{target_calendar}' calendar! [View in Google Calendar]({event_link})")
-                        except Exception:
-                            failed_count += 1
-                            logger.exception(f"Failed to add event #{idx} to calendar.")
-                            st.error(f"Failed to add {entry_type} #{idx} to calendar. Please check your Google connection and try again.")
-                        with st.expander("Extracted Details", expanded=False):
-                            st.json(details.model_dump())
-
-                    if failed_count == 0:
+                    if is_ical_guest:
+                        st.write(f"✅ Validated {len(details_list)} calendar entry(s). Generating `.ics` file...")
+                        ics_bytes = generate_ics(details_list, user_timezone=user_timezone)
+                        ics_filename = build_ics_filename(details_list)
+                        st.session_state["last_ical_file"] = {
+                            "bytes": ics_bytes,
+                            "filename": ics_filename,
+                            "details": [d.model_dump() for d in details_list],
+                        }
+                        _trigger_ics_auto_download(ics_bytes, ics_filename)
                         status.update(
-                            label=f"✅ Successfully added {added_count} calendar entry(s)!",
+                            label=f"✅ Generated `.ics` file with {len(details_list)} calendar entry(s)!",
                             state="complete",
                             expanded=True,
                         )
                     else:
-                        status.update(
-                            label=f"⚠️ Added {added_count} entry(s), {failed_count} failed",
-                            state="error",
-                            expanded=True,
-                        )
+                        st.write(f"✅ Validated {len(details_list)} calendar entry(s). Saving to Google Calendar...")
+
+                        # 2. Save each extracted event with smart calendar routing
+                        service = get_calendar_service(st.session_state["credentials"])
+                        calendar_id_cache = {}
+                        added_count = 0
+                        failed_count = 0
+
+                        for idx, details in enumerate(details_list, start=1):
+                            is_apartment_entry = (app_mode == "apartment") or (details.category == "Apartment Viewing")
+                            target_calendar = "Apartment Visits" if is_apartment_entry else "Events to Decide"
+                            entry_type = "Viewing" if is_apartment_entry else "Event"
+
+                            st.subheader(f"{entry_type} #{idx}")
+                            try:
+                                if target_calendar not in calendar_id_cache:
+                                    calendar_id_cache[target_calendar] = get_or_create_calendar(
+                                        service,
+                                        target_calendar,
+                                        user_timezone=user_timezone,
+                                    )
+                                calendar_id = calendar_id_cache[target_calendar]
+                                event_link = add_event_to_calendar(
+                                    service,
+                                    calendar_id,
+                                    details,
+                                    user_timezone=user_timezone,
+                                )
+                                added_count += 1
+                                st.success(f"🎉 {entry_type} #{idx} added to '{target_calendar}' calendar! [View in Google Calendar]({event_link})")
+                            except Exception:
+                                failed_count += 1
+                                logger.exception(f"Failed to add event #{idx} to calendar.")
+                                st.error(f"Failed to add {entry_type} #{idx} to calendar. Please check your Google connection and try again.")
+                            with st.expander("Extracted Details", expanded=False):
+                                st.json(details.model_dump())
+
+                        if failed_count == 0:
+                            status.update(
+                                label=f"✅ Successfully added {added_count} calendar entry(s)!",
+                                state="complete",
+                                expanded=True,
+                            )
+                        else:
+                            status.update(
+                                label=f"⚠️ Added {added_count} entry(s), {failed_count} failed",
+                                state="error",
+                                expanded=True,
+                            )
 
             except ImageValidationError as exc:
                 logger.warning(f"Image validation error during event extraction: {exc}")
@@ -729,6 +858,22 @@ if submitted:
                 logger.exception("Error during event extraction.")
                 st.error("Something went wrong while processing your input. Please try again.")
                 status.update(label="❌ Extraction failed", state="error", expanded=True)
+
+# Persistent .iCAL download card in guest mode (survives reruns & acts as fallback if browser blocks auto-download)
+if is_ical_guest and st.session_state.get("last_ical_file"):
+    ical_data = st.session_state["last_ical_file"]
+    st.success(f"📅 Your iCalendar file `{ical_data['filename']}` is ready! Download should start automatically — or tap below:")
+    st.download_button(
+        label=f"⬇️ Download {ical_data['filename']}",
+        data=ical_data["bytes"],
+        file_name=ical_data["filename"],
+        mime="text/calendar",
+        use_container_width=True,
+        key="download_ical_btn",
+    )
+    for idx, item_dict in enumerate(ical_data["details"], start=1):
+        with st.expander(f"Extracted Details #{idx}: {item_dict.get('title', 'Event')}", expanded=False):
+            st.json(item_dict)
 
 # --- Information Banner at the Bottom ---
 render_info_banner()
