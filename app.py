@@ -39,7 +39,7 @@ from ical_helper import generate_ics, build_ics_filename
 logger = logging.getLogger(__name__)
 
 # --- Configuration ---
-APP_VERSION = "7.7"
+APP_VERSION = "7.9"
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 RATE_LIMIT_COOLDOWN_SECONDS = 5
 RATE_LIMIT_DAILY_MAX = 30
@@ -200,19 +200,21 @@ st.markdown("""
         font-size: 1.85rem;
         font-weight: 700;
         letter-spacing: -0.02em;
-        color: #111827;
+        color: var(--text-color, inherit);
         margin: 0;
         line-height: 1.2;
     }
     .app-tagline {
         font-size: 0.98rem;
         font-weight: 500;
-        color: #1F2937;
-        margin: 0.4rem 0 0.15rem 0;
+        color: var(--text-color, inherit);
+        opacity: 0.92;
+        margin: 0.45rem 0 0.15rem 0;
     }
     .app-subtitle {
         font-size: 0.85rem;
-        color: #6B7280;
+        color: var(--text-color, inherit);
+        opacity: 0.65;
         margin: 0.15rem 0 0 0;
     }
     /* Landing action cards */
@@ -230,26 +232,27 @@ st.markdown("""
     }
     .action-card:hover {
         transform: translateY(-1px);
-        box-shadow: 0 6px 18px rgba(17, 24, 39, 0.08);
+        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.18);
     }
     .action-card-primary {
-        background: #1B365D;
+        background: #2563EB;
         color: #FFFFFF !important;
-        border: 1px solid #1B365D;
+        border: 1px solid #2563EB;
     }
     .action-card-primary .card-sub {
-        color: #CBD5E1;
+        color: #DBEAFE;
     }
     .action-card-secondary {
-        background: #FFFFFF;
-        color: #111827 !important;
-        border: 1px solid #D1D5DB;
+        background: var(--secondary-background-color, #FFFFFF);
+        color: var(--text-color, inherit) !important;
+        border: 1px solid rgba(128, 128, 128, 0.35);
     }
     .action-card-secondary:hover {
-        border-color: #1B365D;
+        border-color: #2563EB;
     }
     .action-card-secondary .card-sub {
-        color: #6B7280;
+        color: var(--text-color, inherit);
+        opacity: 0.72;
     }
     .card-title {
         font-size: 1.05rem;
@@ -266,9 +269,9 @@ st.markdown("""
         display: inline-block;
         font-size: 0.78rem;
         font-weight: 500;
-        color: #374151;
-        background: #F3F4F6;
-        border: 1px solid #E5E7EB;
+        color: var(--text-color, inherit);
+        background: var(--secondary-background-color, #F3F4F6);
+        border: 1px solid rgba(128, 128, 128, 0.28);
         border-radius: 999px;
         padding: 0.25rem 0.7rem;
         margin-top: 0.2rem;
@@ -291,27 +294,25 @@ st.markdown("""
         color: #FFFFFF;
     }
     .stButton>button:disabled {
-        background-color: #E5E7EB !important;
-        color: #9CA3AF !important;
-        border-color: #E5E7EB !important;
+        background-color: rgba(128, 128, 128, 0.25) !important;
+        color: rgba(128, 128, 128, 0.85) !important;
+        border-color: rgba(128, 128, 128, 0.25) !important;
         cursor: not-allowed !important;
     }
-    /* Subtle ghost Clear button */
+    /* Subtle outline Clear button */
     div.st-key-clearbtn button {
-        background-color: #FFFFFF !important;
-        color: #374151 !important;
-        border: 1px solid #D1D5DB !important;
+        background-color: var(--secondary-background-color, transparent) !important;
+        color: var(--text-color, inherit) !important;
+        border: 1px solid rgba(128, 128, 128, 0.38) !important;
     }
     div.st-key-clearbtn button:hover {
-        background-color: #F9FAFB !important;
-        border-color: #9CA3AF !important;
-        color: #111827 !important;
+        border-color: rgba(128, 128, 128, 0.7) !important;
     }
     /* Compact Logout pill button */
     div.st-key-logoutbtn button {
-        background-color: #F3F4F6 !important;
-        color: #374151 !important;
-        border: 1px solid #E5E7EB !important;
+        background-color: var(--secondary-background-color, #F3F4F6) !important;
+        color: var(--text-color, inherit) !important;
+        border: 1px solid rgba(128, 128, 128, 0.32) !important;
         height: 32px !important;
         padding: 0 12px !important;
         font-size: 0.8rem !important;
@@ -321,35 +322,76 @@ st.markdown("""
         float: right;
     }
     div.st-key-logoutbtn button:hover {
-        background-color: #E5E7EB !important;
-        color: #111827 !important;
+        border-color: rgba(128, 128, 128, 0.65) !important;
     }
     /* Inputs */
     .stTextArea>div>div>textarea {
         border-radius: 10px;
-        border-color: #D1D5DB;
         font-size: 0.95rem;
     }
+    /* Sleek, compact, transparent file uploader that blends into the page */
+    [data-testid="stFileUploader"] {
+        margin-top: -0.25rem;
+    }
     [data-testid="stFileUploaderDropzone"] {
-        border-radius: 10px;
-        padding: 0.65rem 0.9rem;
+        background: transparent !important;
+        border: 1px dashed rgba(128, 128, 128, 0.35) !important;
+        border-radius: 10px !important;
+        padding: 0.45rem 0.75rem !important;
+        min-height: 0 !important;
+        display: flex !important;
+        align-items: center !important;
+        justify-content: space-between !important;
+        gap: 0.75rem !important;
+        transition: border-color 0.15s ease !important;
+    }
+    [data-testid="stFileUploaderDropzone"]:hover {
+        border-color: rgba(128, 128, 128, 0.65) !important;
+    }
+    [data-testid="stFileUploaderDropzoneInstructions"] {
+        margin: 0 !important;
+        gap: 0.4rem !important;
+    }
+    [data-testid="stFileUploaderDropzoneInstructions"] svg,
+    [data-testid="stFileUploaderDropzoneInstructions"] small {
+        display: none !important;
+    }
+    [data-testid="stFileUploaderDropzoneInstructions"] span {
+        font-size: 0.84rem !important;
+        opacity: 0.72 !important;
+    }
+    [data-testid="stFileUploaderDropzone"] button {
+        background: transparent !important;
+        color: var(--text-color, inherit) !important;
+        border: 1px solid rgba(128, 128, 128, 0.42) !important;
+        border-radius: 8px !important;
+        padding: 0.3rem 0.85rem !important;
+        font-size: 0.84rem !important;
+        font-weight: 500 !important;
+        min-height: 0 !important;
+        height: auto !important;
+        white-space: nowrap !important;
+    }
+    [data-testid="stFileUploaderDropzone"] button:hover {
+        border-color: #2563EB !important;
+        color: #60A5FA !important;
     }
     /* Minimal footer */
     .app-footer {
         text-align: center;
         font-size: 0.8rem;
-        color: #9CA3AF;
+        color: var(--text-color, inherit);
+        opacity: 0.7;
         margin-top: 1.5rem;
         padding-top: 0.75rem;
-        border-top: 1px solid #F3F4F6;
+        border-top: 1px solid rgba(128, 128, 128, 0.2);
     }
     .app-footer a {
-        color: #4B5563;
+        color: var(--text-color, inherit);
         text-decoration: none;
         font-weight: 500;
     }
     .app-footer a:hover {
-        color: #1B365D;
         text-decoration: underline;
     }
 </style>
@@ -688,9 +730,9 @@ def render_info_banner():
     with st.expander("ℹ️ How it works, Privacy & Limits", expanded=False):
         st.markdown(
             f"""
-            <div style="font-size: 0.88rem; line-height: 1.55; color: #374151;">
+            <div style="font-size: 0.88rem; line-height: 1.55; color: var(--text-color, inherit);">
                 <p style="margin: 0 0 0.4rem 0; font-weight: 600;">{BANNER_LEAD}</p>
-                <p style="margin: 0 0 0.75rem 0; font-size: 0.83rem; color: #6B7280; font-style: italic;">{BANNER_EG}</p>
+                <p style="margin: 0 0 0.75rem 0; font-size: 0.83rem; opacity: 0.75; font-style: italic;">{BANNER_EG}</p>
                 <ul style="margin: 0; padding-left: 1.25rem;">
                     <li>No database: events go straight to your Google Calendar or download as a local <code>.ics</code> file.</li>
                     <li>{BANNER_FEAT_2}</li>
@@ -784,7 +826,7 @@ else:
             login_url = get_login_url(app_mode)
             safe_login_url = html.escape(login_url, quote=True)
             st.markdown(
-                f'<div style="text-align: right; margin-top: 0.3rem;"><a href="{safe_login_url}" style="font-size: 0.85rem; font-weight: 600; color: #1B365D; text-decoration: none;">🔗 Google Login</a></div>',
+                f'<div style="text-align: right; margin-top: 0.3rem;"><a href="{safe_login_url}" style="font-size: 0.85rem; font-weight: 600; color: #60A5FA; text-decoration: none;">🔗 Google Login</a></div>',
                 unsafe_allow_html=True,
             )
         except Exception:
