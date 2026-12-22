@@ -156,9 +156,11 @@ def _pop_pkce_verifier(nonce: str) -> tuple[Optional[str], str]:
     with store["lock"]:
         entries = store["entries"]
         item = entries.pop(nonce, None)
-        if not item:
+        if not item or len(item) < 2:
             return None, ""
-        verifier, expires_at, stored_binding = item
+        verifier = item[0]
+        expires_at = item[1]
+        stored_binding = item[2] if len(item) >= 3 else ""
         if expires_at <= now:
             return None, ""
         return verifier, stored_binding

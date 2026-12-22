@@ -42,7 +42,7 @@ if not logging.getLogger().handlers:
 logger.setLevel(logging.INFO)
 
 # --- Configuration ---
-APP_VERSION = "9.0"
+APP_VERSION = "9.1"
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 RATE_LIMIT_COOLDOWN_SECONDS = 3
 RATE_LIMIT_DAILY_MAX = 30
@@ -436,7 +436,10 @@ def _get_rate_limit_store():
 
 
 def _get_client_ip() -> str:
-    """Extract the rightmost (proxy-appended) client IP to prevent X-Forwarded-For spoofing."""
+    """Extract the rightmost globally routable public IP from X-Forwarded-For.
+    Skips rotating internal proxy/LB IPs (10.x, 172.16.x, etc.) while still ignoring spoofed leftmost headers.
+    """
+    import ipaddress
     try:
         headers = getattr(st, "context", None) and getattr(st.context, "headers", None)
         if not headers:
@@ -444,6 +447,15 @@ def _get_client_ip() -> str:
         xff = headers.get("X-Forwarded-For") or headers.get("x-forwarded-for") or ""
         if xff:
             parts = [p.strip() for p in xff.split(",") if p.strip()]
+            for candidate in reversed(parts):
+                try:
+                    ip = ipaddress.ip_address(candidate.split("%")[0])
+                    if getattr(ip, "ipv4_mapped", None) is not None:
+                        ip = ip.ipv4_mapped
+                    if ip.is_global:
+                        return str(ip)
+                except ValueError:
+                    continue
             if parts:
                 return parts[-1]
         x_real = headers.get("X-Real-Ip") or headers.get("x-real-ip") or ""
