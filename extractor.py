@@ -1,5 +1,6 @@
 import streamlit as st
-import requests
+import certifi
+import urllib3
 from bs4 import BeautifulSoup
 from anthropic import Anthropic
 from pydantic import BaseModel, Field
@@ -21,8 +22,11 @@ from config_secrets import get_anthropic_api_key, get_anthropic_workspace_id
 
 logger = logging.getLogger(__name__)
 
-# Cap decompressed pixels to ~65 MP (supports 48-50 MP smartphone cameras while blocking decompression bombs)
-Image.MAX_IMAGE_PIXELS = 65_000_000
+# Hard pixel cap (checked from image headers BEFORE decoding any pixel buffer).
+# Pillow raises DecompressionBombError at 2 * Image.MAX_IMAGE_PIXELS, so set it to half the hard cap.
+MAX_IMAGE_PIXELS_HARD = 50_000_000
+MAX_IMAGE_DIMENSION = 12_000
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS_HARD // 2
 
 MAX_BYTES = 2_000_000
 MAX_REDIRECT_HOPS = 5
@@ -44,47 +48,75 @@ class EventDetails(BaseModel):
     source_url: Optional[str] = Field(description="Source URL if provided.")
 
 
-def is_safe_url(url: str) -> bool:
-    """Check if the URL resolves exclusively to globally routable public IPs on HTTP(S) ports.
-    Blocks private, loopback, link-local, CGNAT (100.64.0.0/10), multicast, reserved,
-    unspecified, and IPv4-mapped IPv6 addresses to defend against SSRF.
+def _has_forbidden_url_chars(url: str) -> bool:
+    """Reject backslashes, whitespace, and ASCII control characters that cause URL parser differentials."""
+    if not isinstance(url, str) or not url:
+        return True
+    for ch in url:
+        code = ord(ch)
+        if ch == "\\" or code <= 0x20 or code == 0x7F:
+            return True
+    return False
+
+
+def _validate_and_resolve_url(url: str) -> tuple[str, str, int, str, str]:
+    """Validate URL syntax/scheme/port, reject backslashes/control chars, resolve DNS once,
+    ensure EVERY resolved IP is globally routable, and return (scheme, hostname, port, pinned_ip, target_path).
+    Raises ValueError if the URL is unsafe or invalid.
     """
     import socket
     import ipaddress
+
+    if _has_forbidden_url_chars(url):
+        raise ValueError("URL contains forbidden characters")
+
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("Unsupported URL scheme")
+    if parsed.username or parsed.password:
+        raise ValueError("URL credentials are not allowed")
+    if parsed.port not in (None, 80, 443):
+        raise ValueError("Unsupported URL port")
+
+    hostname = parsed.hostname
+    if not hostname or "\\" in hostname or any(ord(c) <= 0x20 for c in hostname):
+        raise ValueError("Invalid URL hostname")
+
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    results = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    if not results:
+        raise ValueError("Hostname did not resolve")
+
+    validated_ips = []
+    for info in results:
+        ip_str = info[4][0].split("%")[0]
+        ip = ipaddress.ip_address(ip_str)
+        # Unwrap IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1)
+        if getattr(ip, "ipv4_mapped", None) is not None:
+            ip = ip.ipv4_mapped
+        if (
+            not ip.is_global
+            or ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            raise ValueError("URL resolves to a non-public IP address")
+        validated_ips.append(str(ip))
+
+    target_path = parsed.path or "/"
+    if parsed.query:
+        target_path = f"{target_path}?{parsed.query}"
+
+    return parsed.scheme, hostname, port, validated_ips[0], target_path
+
+
+def is_safe_url(url: str) -> bool:
+    """Check if the URL is strictly valid and resolves exclusively to globally routable public IPs."""
     try:
-        parsed = urlparse(url)
-        if parsed.scheme not in ("http", "https"):
-            return False
-        if parsed.username or parsed.password:
-            return False
-        if parsed.port not in (None, 80, 443):
-            return False
-        hostname = parsed.hostname
-        if not hostname:
-            return False
-
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        results = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
-        if not results:
-            return False
-
-        for info in results:
-            ip_str = info[4][0].split("%")[0]
-            ip = ipaddress.ip_address(ip_str)
-            # Unwrap IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1)
-            if getattr(ip, "ipv4_mapped", None) is not None:
-                ip = ip.ipv4_mapped
-            if (
-                not ip.is_global
-                or ip.is_private
-                or ip.is_loopback
-                or ip.is_link_local
-                or ip.is_multicast
-                or ip.is_reserved
-                or ip.is_unspecified
-            ):
-                return False
-
+        _validate_and_resolve_url(url)
         return True
     except Exception:
         return False
@@ -96,65 +128,102 @@ def safe_get(
     max_bytes: int = MAX_BYTES,
     total_timeout: float = FETCH_TOTAL_TIMEOUT,
 ) -> str:
-    """Fetch a public HTTP(S) URL safely, validating every redirect hop against SSRF,
-    enforcing a total wall-clock timeout, and capping the response body size.
-
-    Note (accepted risk): DNS rebinding between is_safe_url() and the subsequent
-    socket connect is documented as a known limitation for this project.
+    """Fetch a public HTTP(S) URL safely by validating every redirect hop, rejecting backslashes/control chars,
+    connecting directly to the exact validated IP (preventing DNS rebinding and parser differentials) with TLS SNI
+    and hostname verification, enforcing a total wall-clock timeout, and capping the response body size.
     """
-    headers = {"User-Agent": "Mozilla/5.0"}
     deadline = time.monotonic() + total_timeout
+    current_url = url
 
-    with requests.Session() as session:
-        session.trust_env = False
-        current_url = url
+    for _ in range(max_hops):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError("Request timed out")
 
-        for _ in range(max_hops):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise ValueError("Request timed out")
+        scheme, hostname, port, pinned_ip, target_path = _validate_and_resolve_url(current_url)
+        default_port = 443 if scheme == "https" else 80
+        host_header = hostname if port == default_port else f"{hostname}:{port}"
+        req_headers = {
+            "Host": host_header,
+            "User-Agent": "Mozilla/5.0",
+            "Accept-Encoding": "gzip, deflate",
+        }
+        req_timeout = urllib3.Timeout(connect=min(5.0, remaining), read=min(10.0, remaining))
 
-            if not is_safe_url(current_url):
-                raise ValueError("URL points to an unsafe or private address")
-
-            resp = session.get(
-                current_url,
-                headers=headers,
-                timeout=(min(5.0, remaining), min(10.0, remaining)),
-                allow_redirects=False,
-                stream=True,
+        if scheme == "https":
+            pool = urllib3.HTTPSConnectionPool(
+                host=pinned_ip,
+                port=port,
+                server_hostname=hostname,
+                assert_hostname=hostname,
+                cert_reqs="CERT_REQUIRED",
+                ca_certs=certifi.where(),
+                maxsize=1,
             )
-            try:
-                if resp.is_redirect or resp.is_permanent_redirect:
-                    location = (resp.headers.get("Location") or "").strip()
-                    if not location:
-                        raise ValueError("Redirect response missing Location header")
-                    current_url = urljoin(current_url, location)
+        else:
+            pool = urllib3.HTTPConnectionPool(
+                host=pinned_ip,
+                port=port,
+                maxsize=1,
+            )
+
+        resp = None
+        try:
+            resp = pool.request(
+                "GET",
+                target_path,
+                headers=req_headers,
+                redirect=False,
+                retries=False,
+                preload_content=False,
+                timeout=req_timeout,
+            )
+
+            if resp.status in (301, 302, 303, 307, 308):
+                location = (resp.headers.get("Location") or "").strip()
+                if not location:
+                    raise ValueError("Redirect response missing Location header")
+                current_url = urljoin(current_url, location)
+                continue
+
+            if resp.status < 200 or resp.status >= 300:
+                raise ValueError(f"HTTP error status {resp.status}")
+
+            chunks = []
+            total_read = 0
+            for chunk in resp.stream(16384):
+                if time.monotonic() > deadline:
+                    raise ValueError("Request timed out while reading response")
+                if not chunk:
                     continue
+                remaining_bytes = max_bytes - total_read
+                if remaining_bytes <= 0:
+                    break
+                if len(chunk) > remaining_bytes:
+                    chunks.append(chunk[:remaining_bytes])
+                    total_read += remaining_bytes
+                    break
+                chunks.append(chunk)
+                total_read += len(chunk)
 
-                resp.raise_for_status()
-
-                chunks = []
-                total_read = 0
-                for chunk in resp.iter_content(chunk_size=16384):
-                    if time.monotonic() > deadline:
-                        raise ValueError("Request timed out while reading response")
-                    if not chunk:
-                        continue
-                    remaining_bytes = max_bytes - total_read
-                    if remaining_bytes <= 0:
-                        break
-                    if len(chunk) > remaining_bytes:
-                        chunks.append(chunk[:remaining_bytes])
-                        total_read += remaining_bytes
-                        break
-                    chunks.append(chunk)
-                    total_read += len(chunk)
-
-                raw = b"".join(chunks)
-                return raw.decode(resp.encoding or "utf-8", errors="replace")
-            finally:
-                resp.close()
+            raw = b"".join(chunks)
+            content_type = resp.headers.get("Content-Type", "")
+            charset_match = re.search(r"charset=([^\s;]+)", content_type, re.IGNORECASE)
+            encoding = charset_match.group(1).strip("\"'") if charset_match else "utf-8"
+            try:
+                return raw.decode(encoding, errors="replace")
+            except LookupError:
+                return raw.decode("utf-8", errors="replace")
+        finally:
+            if resp is not None:
+                try:
+                    resp.release_conn()
+                except Exception:
+                    pass
+            try:
+                pool.close()
+            except Exception:
+                pass
 
     raise ValueError("Too many redirects")
 
@@ -207,7 +276,10 @@ def scrape_url(url: str) -> str:
 
 def is_url(text: str) -> bool:
     try:
-        result = urlparse(text.strip())
+        cleaned = text.strip()
+        if _has_forbidden_url_chars(cleaned):
+            return False
+        result = urlparse(cleaned)
         return result.scheme in ("http", "https") and bool(result.netloc)
     except Exception:
         return False
@@ -257,21 +329,39 @@ class ImageValidationError(ValueError):
     """Raised when an uploaded image fails format, size, or decoding validation."""
 
 
+def _validate_image_header(img: Image.Image) -> tuple[int, int, str]:
+    """Validate format and dimensions strictly from the lazy image header BEFORE decoding pixels."""
+    fmt = img.format
+    if fmt not in SUPPORTED_IMAGE_FORMATS:
+        raise ImageValidationError(
+            f"Unsupported image format ({fmt or 'unknown'}). Please upload a JPG, PNG, HEIC, WEBP, or GIF image."
+        )
+    w, h = img.size
+    if w <= 0 or h <= 0:
+        raise ImageValidationError("Image has invalid dimensions.")
+    if w > MAX_IMAGE_DIMENSION or h > MAX_IMAGE_DIMENSION or (w * h) > MAX_IMAGE_PIXELS_HARD:
+        raise ImageValidationError(
+            "Image resolution is too large (maximum 50 megapixels / 12,000 px per side). Please upload a smaller picture."
+        )
+    return w, h, fmt
+
+
 def inspect_image(image_bytes: bytes) -> tuple[int, int, str]:
-    """Validate an uploaded image and return (width, height, format) without encoding."""
+    """Validate an uploaded image strictly from headers (zero pixel decoding) and return (width, height, format)."""
     try:
         with Image.open(io.BytesIO(image_bytes)) as img:
-            fmt = img.format
-            if fmt not in SUPPORTED_IMAGE_FORMATS:
-                raise ImageValidationError(f"Unsupported image format ({fmt or 'unknown'}). Please upload a JPG, PNG, HEIC, WEBP, or GIF image.")
-            img = ImageOps.exif_transpose(img)
-            w, h = img.size
-            if w <= 0 or h <= 0:
-                raise ImageValidationError("Image has invalid dimensions.")
+            w, h, fmt = _validate_image_header(img)
+            # Check EXIF orientation tag without decoding pixel data
+            try:
+                orientation = img.getexif().get(274, 1)
+                if orientation in (5, 6, 7, 8):
+                    w, h = h, w
+            except Exception:
+                pass
             return w, h, fmt
     except Image.DecompressionBombError:
         logger.warning("Rejected uploaded image exceeding maximum pixel limit.")
-        raise ImageValidationError("Image resolution is too large (maximum 65 megapixels). Please upload a smaller picture.")
+        raise ImageValidationError("Image resolution is too large (maximum 50 megapixels). Please upload a smaller picture.")
     except ImageValidationError:
         raise
     except Exception as e:
@@ -282,6 +372,7 @@ def inspect_image(image_bytes: bytes) -> tuple[int, int, str]:
 def make_preview_image(image_bytes: bytes, max_edge: int = 600) -> bytes:
     """Convert any validated image (including HEIC/HEIF) to an EXIF-oriented JPEG thumbnail for browser preview."""
     with Image.open(io.BytesIO(image_bytes)) as img:
+        _validate_image_header(img)
         img = ImageOps.exif_transpose(img)
         if max(img.size) > max_edge:
             img.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
@@ -300,13 +391,12 @@ def make_preview_image(image_bytes: bytes, max_edge: int = 600) -> bytes:
 def prepare_image_for_llm(image_bytes: bytes, media_type: Optional[str] = None) -> tuple[str, str]:
     """Validate, auto-orient, downscale (max 1280px edge to minimize vision tokens), and
     base64-encode an image for Anthropic's Messages API.
-    Rejects corrupted, unsupported, or decompression-bomb images without falling back to raw bytes.
+    Rejects oversized, corrupted, unsupported, or decompression-bomb images BEFORE decoding pixels.
     Returns (base64_data, normalized_media_type).
     """
     try:
         with Image.open(io.BytesIO(image_bytes)) as img:
-            if img.format not in SUPPORTED_IMAGE_FORMATS:
-                raise ImageValidationError(f"Unsupported image format ({img.format or 'unknown'}). Please upload a JPG, PNG, HEIC, WEBP, or GIF image.")
+            _validate_image_header(img)
             img = ImageOps.exif_transpose(img)
             if max(img.size) > MAX_IMAGE_EDGE:
                 img.thumbnail((MAX_IMAGE_EDGE, MAX_IMAGE_EDGE), Image.Resampling.LANCZOS)

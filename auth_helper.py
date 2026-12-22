@@ -291,22 +291,29 @@ def exchange_code(
         logger.warning("OAuth state verification failed — possible CSRF attempt or expired session.")
         raise ValueError("Invalid or expired OAuth state. Please try logging in again.")
 
-    state_nonce = returned_state.split("__", 1)[0] if isinstance(returned_state, str) else ""
-    verifier = _pop_pkce_verifier(state_nonce)
+    # Always require the browser's encrypted oauth_pkce cookie to bind the callback to the initiating browser (blocks Login CSRF)
+    if not pkce_cookie:
+        logger.warning("OAuth PKCE browser cookie missing — possible Login CSRF or cookies blocked.")
+        raise ValueError("Login session cookie not found. Please enable cookies and click Log In again.")
 
-    if not verifier:
-        if not pkce_cookie:
-            logger.warning("OAuth PKCE verifier not found in server store or browser cookie.")
-            raise ValueError("Login session expired or cookies were blocked. Please click Log In again.")
-        try:
-            verifier = _decrypt(
-                urllib.parse.unquote(pkce_cookie),
-                purpose=PURPOSE_PKCE_COOKIE,
-                ttl=PKCE_COOKIE_MAX_AGE,
-            )
-        except Exception:
-            logger.warning("OAuth PKCE cookie could not be decrypted or expired.")
-            raise ValueError("Login session expired or invalid. Please click Log In again.")
+    try:
+        cookie_verifier = _decrypt(
+            urllib.parse.unquote(pkce_cookie),
+            purpose=PURPOSE_PKCE_COOKIE,
+            ttl=PKCE_COOKIE_MAX_AGE,
+        )
+    except Exception:
+        logger.warning("OAuth PKCE cookie could not be decrypted or expired.")
+        raise ValueError("Login session expired or invalid. Please click Log In again.")
+
+    # Also enforce single-use replay check against server-side store when present on this instance
+    state_nonce = returned_state.split("__", 1)[0] if isinstance(returned_state, str) else ""
+    server_verifier = _pop_pkce_verifier(state_nonce)
+    if server_verifier is not None and not hmac.compare_digest(server_verifier, cookie_verifier):
+        logger.warning("OAuth PKCE cookie mismatch against server verifier — possible Login CSRF.")
+        raise ValueError("Login session verification failed. Please click Log In again.")
+
+    verifier = cookie_verifier
 
     oauth_cfg = get_google_oauth_config()
     data = {

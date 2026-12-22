@@ -1,5 +1,6 @@
-# Streamlit config and secrets
-.streamlit/
+# Streamlit secrets (allow config.toml to be tracked for maxUploadSize & showErrorDetails)
+.streamlit/*
+!.streamlit/config.toml
 secrets.toml
 check_secrets.py
 linkedin_post.txt

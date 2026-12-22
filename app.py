@@ -42,10 +42,12 @@ if not logging.getLogger().handlers:
 logger.setLevel(logging.INFO)
 
 # --- Configuration ---
-APP_VERSION = "8.6"
+APP_VERSION = "8.7"
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 RATE_LIMIT_COOLDOWN_SECONDS = 3
 RATE_LIMIT_DAILY_MAX = 30
+AUTH_GLOBAL_HOURLY_MAX = 300
+AUTH_GLOBAL_WINDOW_SECONDS = 60 * 60  # 1 hour
 GUEST_RATE_LIMIT_MAX_REQUESTS = 3
 GUEST_RATE_LIMIT_WINDOW_SECONDS = 10 * 60  # 10 minutes
 GUEST_GLOBAL_HOURLY_MAX = 120
@@ -165,10 +167,10 @@ if st.query_params.get("page") == "tos":
     st.subheader("1. Fair Use & API Abuse Prevention")
     st.write("To ensure availability and manage API costs, the following constraints are enforced per Google account (per running server instance):")
     st.markdown("- **Input Length Limit:** Text submissions are capped at a maximum of **5,000 characters**.")
-    st.markdown("- **Image Upload Limit:** Uploaded images are capped at **10 MB** and **65 megapixels**.")
+    st.markdown("- **Image Upload Limit:** Uploaded images are capped at **10 MB** and **50 megapixels**.")
     st.markdown("- **Scraping Limits:** A maximum of **3 event URLs** will be processed per capture submission.")
     st.markdown(f"- **Rate Limiting:** A minimum cooldown period of **{RATE_LIMIT_COOLDOWN_SECONDS} seconds** is enforced between consecutive capture submissions.")
-    st.markdown(f"- **Daily Account Limit:** Signed-in accounts are limited to **{RATE_LIMIT_DAILY_MAX} capture requests per day** (UTC, tracked in-memory per server instance).")
+    st.markdown(f"- **Daily Account Limit:** Signed-in accounts are limited to **{RATE_LIMIT_DAILY_MAX} capture requests per day** (UTC, subject to a global service cap of **{AUTH_GLOBAL_HOURLY_MAX} signed-in captures per hour**).")
     st.markdown(f"- **Guest (`.iCAL`) Limit:** Unauthenticated devices are limited to **{GUEST_RATE_LIMIT_MAX_REQUESTS} extractions per 10 minutes** (subject to a global service cap of **{GUEST_GLOBAL_HOURLY_MAX} guest extractions per hour**).")
 
     st.subheader("2. No Automated Requests")
@@ -422,6 +424,7 @@ def _get_rate_limit_store():
     return {
         "lock": threading.Lock(),
         "usage": {},
+        "auth_global_window": [],
         "guest_windows": {},
         "guest_global_window": [],
         "guest_monthly": {
@@ -540,7 +543,9 @@ def _check_and_record_guest_rate_limit(dev_hash: str, guest_keys: list[str]):
 
 
 def _resolve_user_rate_key(credentials) -> str:
-    """Return a keyed hash for per-account (or guest IP/session) cooldown and daily rate limiting."""
+    """Return a keyed hash for per-account (or guest IP/session) cooldown and daily rate limiting.
+    For signed-in users, raises ValueError if the Google account cannot be identified (prevents daily-limit bypass).
+    """
     cached = st.session_state.get("user_id_hash")
     if cached:
         return cached
@@ -554,6 +559,10 @@ def _resolve_user_rate_key(credentials) -> str:
                 return hashed
         except Exception as e:
             logger.warning(f"Could not derive per-account rate-limit key: {e}")
+        raise ValueError(
+            "Unable to verify your Google account identity (calendar list permission is required). "
+            "Please log out and sign in again with calendar list access enabled, or use Guest `.iCAL` Mode."
+        )
     else:
         client_ip = _get_client_ip()
         if client_ip:
@@ -609,13 +618,24 @@ def _trigger_ics_auto_download(ics_bytes: bytes, filename: str) -> None:
     )
 
 
-def _check_and_record_rate_limit(user_key: str):
-    """Enforce per-account cooldown and daily capture cap. Returns error message or None."""
+def _check_and_record_rate_limit(user_key: str, is_authenticated: bool = True):
+    """Enforce per-account cooldown, daily capture cap, and global signed-in hourly cap. Returns error message or None."""
     store = _get_rate_limit_store()
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     now = time.monotonic()
 
     with store["lock"]:
+        if is_authenticated:
+            auth_cutoff = now - AUTH_GLOBAL_WINDOW_SECONDS
+            auth_global = [t for t in store.setdefault("auth_global_window", []) if t > auth_cutoff]
+            store["auth_global_window"] = auth_global
+            if len(auth_global) >= AUTH_GLOBAL_HOURLY_MAX:
+                logger.warning("Global hourly signed-in cap reached (%d/%d).", len(auth_global), AUTH_GLOBAL_HOURLY_MAX)
+                return (
+                    f"🚫 Service is temporarily at capacity ({AUTH_GLOBAL_HOURLY_MAX} captures/hour). "
+                    "Please try again shortly."
+                )
+
         usage = store["usage"]
         # Prune stale date entries to keep memory bounded
         stale_keys = [k for k in usage if k[1] != today]
@@ -636,6 +656,8 @@ def _check_and_record_rate_limit(user_key: str):
         # Record usage BEFORE calling the external API so failed/abusive requests still count
         entry["count"] += 1
         entry["last_ts"] = now
+        if is_authenticated:
+            store["auth_global_window"].append(now)
         return None
 
 
@@ -1015,9 +1037,14 @@ if submitted:
     elif image_error:
         st.error(f"❌ Cannot extract: {image_error}")
     else:
-        # Rate limiting (checked in order: 3s cooldown first, then guest 120/hr + 3/10min limits)
-        user_rate_key = _resolve_user_rate_key(st.session_state["credentials"])
-        rate_limit_error = _check_and_record_rate_limit(user_rate_key)
+        # Rate limiting (checked in order: account identity + 3s cooldown + global cap, then guest 120/hr + 3/10min limits)
+        try:
+            user_rate_key = _resolve_user_rate_key(st.session_state["credentials"])
+        except ValueError as exc:
+            st.error(str(exc))
+            st.stop()
+
+        rate_limit_error = _check_and_record_rate_limit(user_rate_key, is_authenticated=is_logged_in)
         if rate_limit_error:
             st.error(rate_limit_error)
             st.stop()

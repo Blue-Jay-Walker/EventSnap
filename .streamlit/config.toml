@@ -1,0 +1,6 @@
+[server]
+enableStaticServing = true
+maxUploadSize = 10
+
+[client]
+showErrorDetails = "none"
