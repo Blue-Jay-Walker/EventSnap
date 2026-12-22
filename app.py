@@ -17,6 +17,7 @@ from auth_helper import (
     set_tokens_cookie,
     delete_tokens_cookie,
     delete_pkce_cookie,
+    complete_oauth_browser_cookies,
     clear_all_auth_cookies,
     check_and_refresh_tokens,
     get_tokens_from_cookie,
@@ -42,7 +43,7 @@ if not logging.getLogger().handlers:
 logger.setLevel(logging.INFO)
 
 # --- Configuration ---
-APP_VERSION = "9.1"
+APP_VERSION = "9.2"
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 RATE_LIMIT_COOLDOWN_SECONDS = 3
 RATE_LIMIT_DAILY_MAX = 30
@@ -757,14 +758,13 @@ elif "code" in query_params and not st.session_state["credentials"]:
 
         tokens = st.session_state.get("google_tokens")
 
-        # Clean ?code=&state= from the address bar
-        st.query_params.clear()
-
-        # Delete single-use PKCE cookie and store encrypted session cookie without forcing rerun
-        delete_pkce_cookie()
+        # Atomically write google_tokens, clear oauth_pkce, and clean ?code=&state= via history.replaceState
+        # (avoids st.query_params.clear() triggering an iframe reload on Streamlit Community Cloud)
         if tokens:
-            set_tokens_cookie(tokens)
+            complete_oauth_browser_cookies(tokens)
             st.session_state["auth_cookie_log"] = "✅ Signed in with Google."
+        else:
+            delete_pkce_cookie()
     except ValueError as exc:
         logger.warning(f"Authentication failed during code exchange: {exc}")
         st.query_params.clear()

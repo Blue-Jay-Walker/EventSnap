@@ -437,6 +437,43 @@ def delete_pkce_cookie() -> None:
         logger.warning(f"Failed to delete PKCE cookie: {e}")
 
 
+def complete_oauth_browser_cookies(tokens: dict) -> None:
+    """Atomically set google_tokens, clear oauth_pkce, and strip ?code=&state= from the URL without reloading."""
+    try:
+        val_str = json.dumps(tokens)
+        encrypted_val = _encrypt(val_str, purpose=PURPOSE_TOKENS_COOKIE)
+        sec_attrs = _cookie_security_attrs()
+        js_val = json.dumps(encrypted_val)
+        components.html(
+            f"""
+            <script>
+            (function() {{
+                const setTok = "google_tokens=" + encodeURIComponent({js_val}) + "; path=/; max-age={int(TOKENS_COOKIE_MAX_AGE)}; {sec_attrs}";
+                const delPkce = "oauth_pkce=; path=/; max-age=0; {sec_attrs}";
+                for (const win of [window.top, window.parent, window]) {{
+                    try {{ win.document.cookie = setTok; }} catch(e) {{}}
+                    try {{ win.document.cookie = delPkce; }} catch(e) {{}}
+                }}
+                for (const win of [window.top, window.parent, window]) {{
+                    try {{
+                        const u = new URL(win.location.href);
+                        if (u.searchParams.has("code") || u.searchParams.has("state")) {{
+                            u.searchParams.delete("code");
+                            u.searchParams.delete("state");
+                            u.searchParams.delete("scope");
+                            win.history.replaceState({{}}, "", u.pathname + u.search + u.hash);
+                        }}
+                    }} catch(e) {{}}
+                }}
+            }})();
+            </script>
+            """,
+            height=1,
+        )
+    except Exception as e:
+        logger.error(f"Failed to finalize OAuth browser cookies: {e}")
+
+
 def set_tokens_cookie(tokens: dict) -> None:
     """Write the tokens to a browser cookie using JavaScript (valid for 8 hours, encrypted)."""
     try:
