@@ -163,6 +163,7 @@ def _set_cookie(name: str, value: str, max_age: int) -> None:
         f"""
         <script>
         const cookieStr = {js_name} + "=" + encodeURIComponent({js_val}) + "; path=/; max-age={int(max_age)}; {sec_attrs}";
+        try {{ window.top.document.cookie = cookieStr; }} catch(e) {{}}
         try {{ window.parent.document.cookie = cookieStr; }} catch(e) {{}}
         try {{ document.cookie = cookieStr; }} catch(e) {{}}
         </script>
@@ -181,6 +182,7 @@ def _delete_cookies(names: list[str]) -> None:
         js_name = json.dumps(name)
         lines.append(
             f'{{ const c = {js_name} + "=; path=/; max-age=0; {sec_attrs}"; '
+            f'try {{ window.top.document.cookie = c; }} catch(e) {{}} '
             f'try {{ window.parent.document.cookie = c; }} catch(e) {{}} '
             f'try {{ document.cookie = c; }} catch(e) {{}} }}'
         )

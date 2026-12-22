@@ -42,7 +42,7 @@ if not logging.getLogger().handlers:
 logger.setLevel(logging.INFO)
 
 # --- Configuration ---
-APP_VERSION = "8.7"
+APP_VERSION = "8.8"
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 RATE_LIMIT_COOLDOWN_SECONDS = 3
 RATE_LIMIT_DAILY_MAX = 30
@@ -709,9 +709,15 @@ if (
         st.session_state["auth_cookie_log"] = "⚠️ Saved login session expired or was invalid. Please log in again."
         delete_tokens_cookie()
 
-# Check query params for OAuth callback code
+# Check query params for OAuth callback code or OAuth error
 query_params = st.query_params
-if "code" in query_params and not st.session_state["credentials"]:
+auth_error_msg = None
+if "error" in query_params and not st.session_state["credentials"]:
+    oauth_err = query_params["error"][0] if isinstance(query_params["error"], list) else query_params["error"]
+    logger.warning(f"Google OAuth returned error: {oauth_err}")
+    auth_error_msg = f"Google sign-in was cancelled or denied ({oauth_err}). Please try again."
+    st.query_params.clear()
+elif "code" in query_params and not st.session_state["credentials"]:
     try:
         code_val = query_params["code"][0] if isinstance(query_params["code"], list) else query_params["code"]
         state_val = query_params["state"][0] if isinstance(query_params["state"], list) else query_params.get("state")
@@ -733,12 +739,14 @@ if "code" in query_params and not st.session_state["credentials"]:
             st.session_state["auth_cookie_log"] = "✅ Signed in with Google."
     except ValueError as exc:
         logger.warning(f"Authentication failed during code exchange: {exc}")
+        st.query_params.clear()
         delete_pkce_cookie()
-        st.error(f"Authentication failed: {exc}")
+        auth_error_msg = f"Authentication failed: {exc}"
     except Exception:
         logger.exception("Authentication failed during code exchange.")
+        st.query_params.clear()
         delete_pkce_cookie()
-        st.error("Authentication failed. Please try logging in again.")
+        auth_error_msg = "Authentication failed. Please try logging in again."
 
 is_logged_in = st.session_state["credentials"] is not None
 
@@ -857,6 +865,8 @@ def render_info_banner():
 
 if not can_use_app:
     render_title()
+    if auth_error_msg:
+        st.error(auth_error_msg)
     if st.session_state.pop("just_logged_out", False):
         # Execute browser cookie deletion on this clean logged-out render
         clear_all_auth_cookies()
@@ -882,7 +892,7 @@ if not can_use_app:
             safe_login_url = html.escape(login_url, quote=True)
             st.markdown(
                 f"""
-                <a class="action-card action-card-primary" href="{safe_login_url}">
+                <a class="action-card action-card-primary" href="{safe_login_url}" target="_top">
                     <p class="card-title">🔗 Log In with Google</p>
                     <p class="card-sub">Save directly to your dedicated Google Calendar.</p>
                 </a>
@@ -936,7 +946,7 @@ else:
             login_url = get_login_url(app_mode)
             safe_login_url = html.escape(login_url, quote=True)
             st.markdown(
-                f'<div style="text-align: right; margin-top: 0.3rem;"><a href="{safe_login_url}" style="font-size: 0.85rem; font-weight: 600; color: #3B82F6; text-decoration: none;">🔗 Google Login</a></div>',
+                f'<div style="text-align: right; margin-top: 0.3rem;"><a href="{safe_login_url}" target="_top" style="font-size: 0.85rem; font-weight: 600; color: #3B82F6; text-decoration: none;">🔗 Google Login</a></div>',
                 unsafe_allow_html=True,
             )
         except Exception:
