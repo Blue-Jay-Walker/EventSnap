@@ -17,6 +17,7 @@ from auth_helper import (
     set_tokens_cookie,
     delete_tokens_cookie,
     delete_pkce_cookie,
+    strip_oauth_query_params,
     complete_oauth_browser_cookies,
     clear_all_auth_cookies,
     check_and_refresh_tokens,
@@ -43,7 +44,7 @@ if not logging.getLogger().handlers:
 logger.setLevel(logging.INFO)
 
 # --- Configuration ---
-APP_VERSION = "9.3"
+APP_VERSION = "9.4"
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 RATE_LIMIT_COOLDOWN_SECONDS = 3
 RATE_LIMIT_DAILY_MAX = 30
@@ -763,31 +764,46 @@ if "error" in query_params and not st.session_state["credentials"]:
     logger.warning(f"Google OAuth returned error: {oauth_err}")
     auth_error_msg = f"Google sign-in was cancelled or denied ({oauth_err}). Please try again."
     st.query_params.clear()
-elif "code" in query_params and not st.session_state["credentials"]:
+elif "code" in query_params and not st.session_state["credentials"] and not st.session_state.get("pending_oauth_login"):
     try:
         code_val = query_params["code"][0] if isinstance(query_params["code"], list) else query_params["code"]
         state_val = query_params["state"][0] if isinstance(query_params["state"], list) else query_params.get("state")
         pkce_cookie = cookies.get("oauth_pkce") if cookies else None
 
-        creds, redirect_mode = exchange_code(
+        creds, redirect_mode, cookie_verified = exchange_code(
             code_val,
             state_val,
             pkce_cookie=pkce_cookie,
-            client_ip=_get_client_ip(),
-            user_agent=_get_client_user_agent(),
         )
-        st.session_state["credentials"] = creds
-        st.session_state.pop("logged_out", None)
-
         tokens = st.session_state.get("google_tokens")
 
-        # Atomically write google_tokens, clear oauth_pkce, and clean ?code=&state= via history.replaceState
-        # (avoids st.query_params.clear() triggering an iframe reload on Streamlit Community Cloud)
-        if tokens:
-            complete_oauth_browser_cookies(tokens)
-            st.session_state["auth_cookie_log"] = "✅ Signed in with Google."
+        # Verify Google account identity right away
+        primary_email = get_primary_calendar_id(get_calendar_service(creds))
+        if not primary_email:
+            raise ValueError(
+                "Could not verify your Google account email (calendar list permission is required). Please try again."
+            )
+
+        if cookie_verified:
+            st.session_state["credentials"] = creds
+            st.session_state["user_email"] = primary_email
+            st.session_state["user_id_hash"] = hash_user_identifier(primary_email)
+            st.session_state.pop("logged_out", None)
+            if tokens:
+                complete_oauth_browser_cookies(tokens)
+                st.session_state["auth_cookie_log"] = f"✅ Signed in as {primary_email}."
+            else:
+                delete_pkce_cookie()
+                strip_oauth_query_params()
         else:
-            delete_pkce_cookie()
+            # Proxy stripped the oauth_pkce cookie: require 1-click confirmation of the account email
+            # to deterministically block Login CSRF without relying on flaky IP/UA headers.
+            st.session_state["pending_oauth_login"] = {
+                "creds": creds,
+                "tokens": tokens,
+                "email": primary_email,
+            }
+            strip_oauth_query_params()
     except ValueError as exc:
         logger.warning(f"Authentication failed during code exchange: {exc}")
         st.query_params.clear()
@@ -918,6 +934,32 @@ if not can_use_app:
     render_title()
     if auth_error_msg:
         st.error(auth_error_msg)
+
+    pending_login = st.session_state.get("pending_oauth_login")
+    if pending_login:
+        pending_email = pending_login["email"]
+        st.info(f"Confirm sign-in as **{pending_email}** to connect your Google Calendar:")
+        col_confirm, col_cancel = st.columns([3, 1.5])
+        with col_confirm:
+            if st.button(f"✅ Continue as {pending_email}", use_container_width=True, key="confirm_login_btn"):
+                st.session_state["credentials"] = pending_login["creds"]
+                st.session_state["user_email"] = pending_email
+                st.session_state["user_id_hash"] = hash_user_identifier(pending_email)
+                st.session_state.pop("logged_out", None)
+                st.session_state.pop("pending_oauth_login", None)
+                if pending_login.get("tokens"):
+                    st.session_state["google_tokens"] = pending_login["tokens"]
+                    st.session_state["pending_set_tokens_cookie"] = pending_login["tokens"]
+                st.session_state["auth_cookie_log"] = f"✅ Signed in as {pending_email}."
+                st.rerun()
+        with col_cancel:
+            if st.button("Cancel", use_container_width=True, key="clearbtn"):
+                st.session_state.pop("pending_oauth_login", None)
+                st.session_state.pop("google_tokens", None)
+                st.rerun()
+        render_info_banner()
+        st.stop()
+
     if st.session_state.pop("just_logged_out", False):
         # Execute browser cookie deletion on this clean logged-out render
         clear_all_auth_cookies()
@@ -930,11 +972,7 @@ if not can_use_app:
     login_url = None
     login_url_error = False
     try:
-        login_url = get_login_url(
-            app_mode,
-            client_ip=_get_client_ip(),
-            user_agent=_get_client_user_agent(),
-        )
+        login_url = get_login_url(app_mode)
     except Exception:
         logger.exception("Could not generate login URL.")
         login_url_error = True
@@ -975,16 +1013,22 @@ def _handle_logout():
     st.session_state["just_logged_out"] = True
     st.session_state.pop("google_tokens", None)
     st.session_state.pop("user_id_hash", None)
+    st.session_state.pop("user_email", None)
+    st.session_state.pop("pending_oauth_login", None)
     st.session_state.pop("oauth_pkce_verifier", None)
     st.session_state.pop("oauth_state", None)
 
+
+if st.session_state.get("pending_set_tokens_cookie"):
+    complete_oauth_browser_cookies(st.session_state.pop("pending_set_tokens_cookie"))
 
 # --- Compact Top Bar ---
 if is_logged_in:
     col_status, col_action = st.columns([8, 3])
     with col_status:
+        acct_label = st.session_state.get("user_email") or DEFAULT_CALENDAR
         st.markdown(
-            f'<span class="mode-pill">● Google Calendar connected · {html.escape(DEFAULT_CALENDAR)}</span>',
+            f'<span class="mode-pill">● {html.escape(acct_label)} · {html.escape(DEFAULT_CALENDAR)}</span>',
             unsafe_allow_html=True,
         )
     with col_action:
@@ -998,11 +1042,7 @@ else:
         )
     with col_action:
         try:
-            login_url = get_login_url(
-                app_mode,
-                client_ip=_get_client_ip(),
-                user_agent=_get_client_user_agent(),
-            )
+            login_url = get_login_url(app_mode)
             safe_login_url = html.escape(login_url, quote=True)
             st.markdown(
                 f'<div style="text-align: right; margin-top: 0.3rem;"><a href="{safe_login_url}" target="_blank" rel="noopener noreferrer" style="font-size: 0.85rem; font-weight: 600; color: #3B82F6; text-decoration: none;">🔗 Google Login</a></div>',
