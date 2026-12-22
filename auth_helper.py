@@ -124,32 +124,44 @@ def _get_pkce_store() -> dict:
     return {"lock": threading.Lock(), "entries": {}}
 
 
-def _save_pkce_verifier(nonce: str, verifier: str) -> None:
+def _compute_client_binding(client_ip: str = "", user_agent: str = "") -> str:
+    """Compute a keyed hash binding an OAuth PKCE flow to the initiating client (IP + User-Agent)."""
+    raw = f"{(client_ip or '').strip()}|{(user_agent or '').strip()}"
+    return hmac.new(
+        _derive_key(PURPOSE_PKCE_COOKIE),
+        raw.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _save_pkce_verifier(nonce: str, verifier: str, client_binding: str = "") -> None:
     store = _get_pkce_store()
     now = time.time()
     with store["lock"]:
         entries = store["entries"]
-        expired = [k for k, (_, exp) in entries.items() if exp <= now]
+        expired = [k for k, item in entries.items() if item[1] <= now]
         for k in expired:
             del entries[k]
         if len(entries) >= 2000:
             oldest_key = min(entries, key=lambda k: entries[k][1])
             del entries[oldest_key]
-        entries[nonce] = (verifier, now + PKCE_COOKIE_MAX_AGE)
+        entries[nonce] = (verifier, now + PKCE_COOKIE_MAX_AGE, client_binding)
 
 
-def _pop_pkce_verifier(nonce: str) -> Optional[str]:
+def _pop_pkce_verifier(nonce: str) -> tuple[Optional[str], str]:
     if not nonce:
-        return None
+        return None, ""
     store = _get_pkce_store()
     now = time.time()
     with store["lock"]:
         entries = store["entries"]
         item = entries.pop(nonce, None)
         if not item:
-            return None
-        verifier, expires_at = item
-        return verifier if expires_at > now else None
+            return None, ""
+        verifier, expires_at, stored_binding = item
+        if expires_at <= now:
+            return None, ""
+        return verifier, stored_binding
 
 
 def _set_cookie(name: str, value: str, max_age: int) -> None:
@@ -241,8 +253,8 @@ def verify_secure_state(state: str) -> tuple[bool, str]:
         return False, "event"
 
 
-def get_login_url(mode: str = "event") -> str:
-    """Build the Google OAuth authorization URL with PKCE bound to a browser cookie."""
+def get_login_url(mode: str = "event", client_ip: str = "", user_agent: str = "") -> str:
+    """Build the Google OAuth authorization URL with PKCE bound to the browser cookie and client fingerprint."""
     safe_mode = _normalize_mode(mode)
     oauth_cfg = get_google_oauth_config()
     client_id = oauth_cfg["client_id"]
@@ -263,8 +275,9 @@ def get_login_url(mode: str = "event") -> str:
     else:
         challenge = _pkce_challenge(verifier)
 
-    # Save PKCE verifier both server-side (immune to iframe cookie blocking) and in encrypted cookie (multi-instance fallback)
-    _save_pkce_verifier(state_nonce, verifier)
+    # Save PKCE verifier server-side (bound to client IP + User-Agent) and in encrypted browser cookie
+    binding = _compute_client_binding(client_ip, user_agent)
+    _save_pkce_verifier(state_nonce, verifier, client_binding=binding)
     set_pkce_cookie(verifier)
 
     params = {
@@ -285,37 +298,48 @@ def exchange_code(
     code: str,
     returned_state: str = None,
     pkce_cookie: str = None,
+    client_ip: str = "",
+    user_agent: str = "",
 ) -> tuple[Credentials, str]:
-    """Exchange authorization code for Google OAuth credentials with state + PKCE verification.
+    """Exchange authorization code for Google OAuth credentials with state + PKCE + browser/client binding.
     Returns (Credentials, verified_mode)."""
     is_valid, mode = verify_secure_state(returned_state)
     if not is_valid:
         logger.warning("OAuth state verification failed — possible CSRF attempt or expired session.")
         raise ValueError("Invalid or expired OAuth state. Please try logging in again.")
 
-    # Always require the browser's encrypted oauth_pkce cookie to bind the callback to the initiating browser (blocks Login CSRF)
-    if not pkce_cookie:
-        logger.warning("OAuth PKCE browser cookie missing — possible Login CSRF or cookies blocked.")
-        raise ValueError("Login session cookie not found. Please enable cookies and click Log In again.")
-
-    try:
-        cookie_verifier = _decrypt(
-            urllib.parse.unquote(pkce_cookie),
-            purpose=PURPOSE_PKCE_COOKIE,
-            ttl=PKCE_COOKIE_MAX_AGE,
-        )
-    except Exception:
-        logger.warning("OAuth PKCE cookie could not be decrypted or expired.")
-        raise ValueError("Login session expired or invalid. Please click Log In again.")
-
-    # Also enforce single-use replay check against server-side store when present on this instance
     state_nonce = returned_state.split("__", 1)[0] if isinstance(returned_state, str) else ""
-    server_verifier = _pop_pkce_verifier(state_nonce)
-    if server_verifier is not None and not hmac.compare_digest(server_verifier, cookie_verifier):
-        logger.warning("OAuth PKCE cookie mismatch against server verifier — possible Login CSRF.")
-        raise ValueError("Login session verification failed. Please click Log In again.")
+    server_verifier, stored_binding = _pop_pkce_verifier(state_nonce)
 
-    verifier = cookie_verifier
+    cookie_verifier = None
+    if pkce_cookie:
+        try:
+            cookie_verifier = _decrypt(
+                urllib.parse.unquote(pkce_cookie),
+                purpose=PURPOSE_PKCE_COOKIE,
+                ttl=PKCE_COOKIE_MAX_AGE,
+            )
+        except Exception:
+            logger.warning("OAuth PKCE cookie could not be decrypted or expired.")
+            raise ValueError("Login session expired or invalid. Please click Log In again.")
+
+    if cookie_verifier:
+        # Strongest path (Cloud Run / localhost): verify browser cookie and single-use server verifier match
+        if server_verifier is not None and not hmac.compare_digest(server_verifier, cookie_verifier):
+            logger.warning("OAuth PKCE cookie mismatch against server verifier — possible Login CSRF.")
+            raise ValueError("Login session verification failed. Please click Log In again.")
+        verifier = cookie_verifier
+    elif server_verifier:
+        # Streamlit Community Cloud path (proxy strips custom JS cookies): enforce single-use server verifier
+        # strictly bound to the initiating client's IP + User-Agent (blocks cross-user Login CSRF).
+        current_binding = _compute_client_binding(client_ip, user_agent)
+        if not stored_binding or not hmac.compare_digest(stored_binding, current_binding):
+            logger.warning("OAuth PKCE client binding mismatch — possible Login CSRF.")
+            raise ValueError("Login session did not match this browser/device. Please click Log In again.")
+        verifier = server_verifier
+    else:
+        logger.warning("OAuth PKCE verifier missing from both cookie and server store.")
+        raise ValueError("Login session expired or not found. Please click Log In again.")
 
     oauth_cfg = get_google_oauth_config()
     data = {

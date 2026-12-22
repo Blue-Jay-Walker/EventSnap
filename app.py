@@ -42,7 +42,7 @@ if not logging.getLogger().handlers:
 logger.setLevel(logging.INFO)
 
 # --- Configuration ---
-APP_VERSION = "8.9"
+APP_VERSION = "9.0"
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 RATE_LIMIT_COOLDOWN_SECONDS = 3
 RATE_LIMIT_DAILY_MAX = 30
@@ -452,6 +452,16 @@ def _get_client_ip() -> str:
         return ""
 
 
+def _get_client_user_agent() -> str:
+    try:
+        headers = getattr(st, "context", None) and getattr(st.context, "headers", None)
+        if not headers:
+            return ""
+        return str(headers.get("User-Agent") or headers.get("user-agent") or "").strip()
+    except Exception:
+        return ""
+
+
 def _resolve_guest_device_keys(cookies_obj) -> tuple[str, list[str]]:
     """Return (device_hash, list_of_rate_keys) for guest rate limiting and monthly unique-guest logging."""
     raw_dev_cookie = cookies_obj.get("eventsnap_device_id") if cookies_obj else None
@@ -723,7 +733,13 @@ elif "code" in query_params and not st.session_state["credentials"]:
         state_val = query_params["state"][0] if isinstance(query_params["state"], list) else query_params.get("state")
         pkce_cookie = cookies.get("oauth_pkce") if cookies else None
 
-        creds, redirect_mode = exchange_code(code_val, state_val, pkce_cookie=pkce_cookie)
+        creds, redirect_mode = exchange_code(
+            code_val,
+            state_val,
+            pkce_cookie=pkce_cookie,
+            client_ip=_get_client_ip(),
+            user_agent=_get_client_user_agent(),
+        )
         st.session_state["credentials"] = creds
         st.session_state.pop("logged_out", None)
 
@@ -879,7 +895,11 @@ if not can_use_app:
     login_url = None
     login_url_error = False
     try:
-        login_url = get_login_url(app_mode)
+        login_url = get_login_url(
+            app_mode,
+            client_ip=_get_client_ip(),
+            user_agent=_get_client_user_agent(),
+        )
     except Exception:
         logger.exception("Could not generate login URL.")
         login_url_error = True
@@ -943,7 +963,11 @@ else:
         )
     with col_action:
         try:
-            login_url = get_login_url(app_mode)
+            login_url = get_login_url(
+                app_mode,
+                client_ip=_get_client_ip(),
+                user_agent=_get_client_user_agent(),
+            )
             safe_login_url = html.escape(login_url, quote=True)
             st.markdown(
                 f'<div style="text-align: right; margin-top: 0.3rem;"><a href="{safe_login_url}" target="_blank" rel="noopener noreferrer" style="font-size: 0.85rem; font-weight: 600; color: #3B82F6; text-decoration: none;">🔗 Google Login</a></div>',
