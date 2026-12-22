@@ -42,7 +42,7 @@ if not logging.getLogger().handlers:
 logger.setLevel(logging.INFO)
 
 # --- Configuration ---
-APP_VERSION = "8.8"
+APP_VERSION = "8.9"
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 RATE_LIMIT_COOLDOWN_SECONDS = 3
 RATE_LIMIT_DAILY_MAX = 30
@@ -892,7 +892,7 @@ if not can_use_app:
             safe_login_url = html.escape(login_url, quote=True)
             st.markdown(
                 f"""
-                <a class="action-card action-card-primary" href="{safe_login_url}" target="_top">
+                <a class="action-card action-card-primary" href="{safe_login_url}" target="_blank" rel="noopener noreferrer">
                     <p class="card-title">🔗 Log In with Google</p>
                     <p class="card-sub">Save directly to your dedicated Google Calendar.</p>
                 </a>
@@ -946,7 +946,7 @@ else:
             login_url = get_login_url(app_mode)
             safe_login_url = html.escape(login_url, quote=True)
             st.markdown(
-                f'<div style="text-align: right; margin-top: 0.3rem;"><a href="{safe_login_url}" target="_top" style="font-size: 0.85rem; font-weight: 600; color: #3B82F6; text-decoration: none;">🔗 Google Login</a></div>',
+                f'<div style="text-align: right; margin-top: 0.3rem;"><a href="{safe_login_url}" target="_blank" rel="noopener noreferrer" style="font-size: 0.85rem; font-weight: 600; color: #3B82F6; text-decoration: none;">🔗 Google Login</a></div>',
                 unsafe_allow_html=True,
             )
         except Exception:
