@@ -43,7 +43,7 @@ if not logging.getLogger().handlers:
 logger.setLevel(logging.INFO)
 
 # --- Configuration ---
-APP_VERSION = "9.2"
+APP_VERSION = "9.3"
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 RATE_LIMIT_COOLDOWN_SECONDS = 3
 RATE_LIMIT_DAILY_MAX = 30
@@ -437,30 +437,53 @@ def _get_rate_limit_store():
 
 
 def _get_client_ip() -> str:
-    """Extract the rightmost globally routable public IP from X-Forwarded-For.
-    Skips rotating internal proxy/LB IPs (10.x, 172.16.x, etc.) while still ignoring spoofed leftmost headers.
+    """Resolve the user's real client IP cleanly across Streamlit Community Cloud and Cloud Run.
+    Avoids picking rotating CDN/edge proxy IPs appended on the right of X-Forwarded-For.
     """
     import ipaddress
+
+    def _valid_public_ip(raw: str) -> str:
+        if not raw:
+            return ""
+        try:
+            ip = ipaddress.ip_address(raw.strip().split("%")[0])
+            if getattr(ip, "ipv4_mapped", None) is not None:
+                ip = ip.ipv4_mapped
+            return str(ip) if ip.is_global else ""
+        except ValueError:
+            return ""
+
     try:
+        # 1. Prefer Streamlit's native st.context.ip_address (>= 1.45) when globally routable
+        ctx_ip = getattr(getattr(st, "context", None), "ip_address", None)
+        if ctx_ip:
+            pub = _valid_public_ip(str(ctx_ip))
+            if pub:
+                return pub
+
         headers = getattr(st, "context", None) and getattr(st.context, "headers", None)
         if not headers:
             return ""
+
+        # 2. Prefer single-value edge client IP headers if provided
+        for hdr in ("CF-Connecting-IP", "cf-connecting-ip", "True-Client-IP", "true-client-ip", "X-Real-Ip", "x-real-ip"):
+            val = headers.get(hdr)
+            if val:
+                pub = _valid_public_ip(str(val))
+                if pub:
+                    return pub
+
+        # 3. X-Forwarded-For: on Streamlit Community Cloud, format is "<client_ip>, <rotating_edge_ip>"
         xff = headers.get("X-Forwarded-For") or headers.get("x-forwarded-for") or ""
         if xff:
             parts = [p.strip() for p in xff.split(",") if p.strip()]
-            for candidate in reversed(parts):
-                try:
-                    ip = ipaddress.ip_address(candidate.split("%")[0])
-                    if getattr(ip, "ipv4_mapped", None) is not None:
-                        ip = ip.ipv4_mapped
-                    if ip.is_global:
-                        return str(ip)
-                except ValueError:
-                    continue
+            for candidate in parts:
+                pub = _valid_public_ip(candidate)
+                if pub:
+                    return pub
             if parts:
-                return parts[-1]
-        x_real = headers.get("X-Real-Ip") or headers.get("x-real-ip") or ""
-        return x_real.strip()
+                return parts[0]
+        return ""
     except Exception:
         return ""
 
